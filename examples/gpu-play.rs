@@ -3,8 +3,12 @@
 //! giving the one before back), and prints what it cost.
 //!
 //! ```sh
-//! cargo run --release --example gpu-play -- FILE [--jail] [--hwdec] [--size WxH] [--check]
+//! cargo run --release --example gpu-play -- FILE [--jail] [--hwdec] [--size WxH] [--check] [--warm]
 //! ```
+//!
+//! `--warm` starts the helper with no file, waits until it says it's ready, and only then
+//! gives it the file: the first frame is timed from then, as if the app had started the
+//! player before the user chose a file.
 //!
 //! `--check` reads the first frame back from its dmabuf and prints the middle pixel, which
 //! shows the frames cross the processes whole and in the right colours.
@@ -62,8 +66,24 @@ fn main() {
         Vendor::Other => "other",
     };
     command.arg(if flag("--hwdec") { name } else { "software" });
-    let start = Instant::now();
-    let mut started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size, std::env::var_os("GPU_PLAY_DEBUG").is_some()).expect("the helper");
+    let debug = std::env::var_os("GPU_PLAY_DEBUG").is_some();
+    let mut start = Instant::now();
+    let mut started = if flag("--warm") {
+        let started = gpu_helper::start_warm(command, node, size, debug).expect("the helper");
+        loop {
+            match gpu_helper::receive(&started.socket) {
+                Ok(Some((text, _))) if text == "hello" => break,
+                Ok(Some(_)) => {}
+                _ => panic!("the helper ended while warming up"),
+            }
+        }
+        println!("warm after {:.0} ms", start.elapsed().as_secs_f64() * 1000.0);
+        start = Instant::now();
+        gpu_helper::load(&started.socket, &File::open(&file).expect("the file")).expect("load");
+        started
+    } else {
+        gpu_helper::start(command, File::open(&file).expect("the file"), node, size, debug).expect("the helper")
+    };
     if gpu_helper::send(&started.socket, "play", &[]).is_err() {
         // Gone before it could be told to play: say how it ended.
         println!("the helper ended at once: {:?}", started.child.wait());
