@@ -340,8 +340,9 @@ mod tests {
     #[test]
     fn the_gpu_jail_cant_make_a_user_namespace() {
         let can_jail = Command::new("bwrap").args(["--unshare-user", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success());
-        if !can_jail || !Path::new("/usr/bin/unshare").exists() {
-            eprintln!("skipped: no bubblewrap with user namespaces here");
+        // The GPU jail binds /dev/dri, so it can't start where there's no card (CI).
+        if !can_jail || !Path::new("/usr/bin/unshare").exists() || !Path::new("/dev/dri").is_dir() {
+            eprintln!("skipped: no bubblewrap with user namespaces, or no /dev/dri, here");
             return;
         }
         // With sound too: the sound socket's bind loosens nothing. A plain file stands in for

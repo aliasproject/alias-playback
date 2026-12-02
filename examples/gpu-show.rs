@@ -97,16 +97,19 @@ fn main() {
     gpu_helper::send(&socket, "play", &[]).expect("play");
 
     // The helper's messages, read on their own thread and handed over with a wake-up.
-    let (tx, rx) = mpsc::channel::<(String, Vec<OwnedFd>)>();
+    // `None` once the helper is gone, said or not, so a silent death doesn't hang this.
+    let (tx, rx) = mpsc::channel::<Option<(String, Vec<OwnedFd>)>>();
     let (wake_read, wake_write) = rustix::pipe::pipe().expect("pipe");
     let reading = socket.try_clone().expect("a copy");
     std::thread::spawn(move || {
         while let Ok(Some(message)) = gpu_helper::receive(&reading) {
-            if tx.send(message).is_err() {
+            if tx.send(Some(message)).is_err() {
                 break;
             }
             let _ = rustix::io::write(&wake_write, &[1]);
         }
+        let _ = tx.send(None);
+        let _ = rustix::io::write(&wake_write, &[1]);
     });
 
     let mut buffers: [Option<wl_buffer::WlBuffer>; SLOTS] = [None, None, None];
@@ -138,7 +141,11 @@ fn main() {
             };
         }
         let _ = rustix::io::read(&wake_read, &mut scratch);
-        for (text, fds) in rx.try_iter() {
+        for message in rx.try_iter() {
+            let Some((text, fds)) = message else {
+                done = true;
+                break;
+            };
             match gpu_helper::parse_said(&text) {
                 Some(Said::Buffer { slot, width, height, fourcc, modifier, stride, offset }) if fds.len() == 1 => {
                     let params = dmabuf.create_params(&qh, ());

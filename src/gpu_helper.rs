@@ -35,6 +35,9 @@ pub const SLOTS: usize = 3;
 pub const MAX_W: u32 = 7680;
 pub const MAX_H: u32 = 4320;
 const MAX_MESSAGE: usize = 256;
+/// The most a driver pads a buffer's row by: tiled layouts round rows up to their tile's
+/// width, a few KiB at most.
+const MAX_ROW_PADDING: u64 = 64 * 1024;
 const REPORT_EVERY: Duration = Duration::from_millis(100);
 
 /// What the player says.
@@ -164,7 +167,9 @@ pub fn parse_said(line: &str) -> Option<Said> {
         ("dropped", 3) => Some(Said::Dropped { decoder: n(1)?, late: n(2)? }),
         ("buffer", 8) => {
             let (width, height, stride) = (small(2)?, small(3)?, small(6)?);
-            if width == 0 || height == 0 || width > MAX_W || height > MAX_H || u64::from(stride) < u64::from(width) * 4 {
+            // Only the one format the player makes, and a row no longer than a padded one.
+            let row = u64::from(width) * 4;
+            if width == 0 || height == 0 || width > MAX_W || height > MAX_H || u64::from(stride) < row || u64::from(stride) > row + MAX_ROW_PADDING || small(4)? != crate::gpu::FOURCC_XRGB8888 {
                 return None;
             }
             Some(Said::Buffer { slot: slot(1)?, width, height, fourcc: small(4)?, modifier: n(5)?, stride, offset: small(7)? })
@@ -390,7 +395,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     player.on_wakeup(move || for_events.with(|_| ()));
     if debug && let Ok(logs) = socket.try_clone() {
         player.on_log(c"v", move |module, text| {
-            let line: String = format!("log {module}: {text}").chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_MESSAGE - 1).collect();
+            let mut line: String = format!("log {module}: {text}").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            // In bytes, as a packet is: a longer one would be cut and dropped.
+            line.truncate(line.floor_char_boundary(MAX_MESSAGE - 1));
             let _ = send(&logs, &line, &[]);
         });
     }
@@ -446,6 +453,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let mut told_decoder = false;
     // Hardware decoding in use, and whether this file has already fallen back from it.
     let (mut hardware, mut fell_back) = (false, false);
+    // A new frame not drawn yet, as every buffer was held; and the size of the last drawn.
+    let (mut owed, mut drawn_size) = (false, None);
     loop {
         let deadline = (state.line() != reported).then_some(last_report + REPORT_EVERY);
         let woken = wake.wait(deadline);
@@ -467,7 +476,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 }
                 Some("seek") => number(words.next()).map_or(Ok(()), |by| player.seek_by(by)),
                 Some("seekat") => number(words.next()).map_or(Ok(()), |at| player.seek_to(at)),
-                Some("volume") => number(words.next()).map_or(Ok(()), |v| player.set_volume(v)),
+                Some("volume") => number(words.next()).map_or(Ok(()), |v| player.set_volume(v.clamp(0.0, 100.0))),
                 Some("mute") => player.set_muted(true),
                 Some("unmute") => player.set_muted(false),
                 _ => Ok(()),
@@ -540,13 +549,16 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
         // Drawn before the state is reported, so the last frame reaches the app before it
         // hears the video has ended.
         'draw: {
-            if !render.new_frame() {
-                break 'draw;
-            }
+            owed |= render.new_frame();
             let Some(natural) = natural else { break 'draw };
             let (fw, fh) = fit(natural, woken.size);
-            // The next buffer the app isn't holding. With none free, this frame is skipped and
-            // libmpv counts it as late.
+            // A new size draws the frame again, paused or stopped too.
+            let resized = drawn_size.is_some_and(|size| size != (fw, fh));
+            if !owed && !resized {
+                break 'draw;
+            }
+            // The next buffer the app isn't holding. With none free, the frame waits for one:
+            // the app giving one back wakes this loop.
             let Some(slot) = (0..SLOTS).map(|i| (next + i) % SLOTS).find(|s| !woken.held[*s]) else { break 'draw };
             prepare(&gpu, &socket, &mut targets, slot, (fw, fh));
             let target = targets[slot].as_ref().expect("made above");
@@ -557,6 +569,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 gpu.finish();
                 finishing = (finishing.0 + finish.elapsed(), finishing.1 + 1);
                 render.report_swap();
+                (owed, drawn_size) = (false, Some((fw, fh)));
                 wake.with(|shared| shared.held[slot] = true);
                 say(&format!("frame {slot}"));
                 // Held paused until now, so the first frame is drawn without hurrying and none is
@@ -681,21 +694,24 @@ mod tests {
 
     #[test]
     fn nonsense_is_refused() {
+        let xr24 = crate::gpu::FOURCC_XRGB8888;
         for line in [
-            "",
-            "frame 3",
-            "frame",
-            "frame 1 2",
-            "buffer 3 10 10 1 0 40 0",
-            "buffer 0 10 10 1 0 39 0",
-            "buffer 0 0 10 1 0 40 0",
-            "buffer 0 7681 10 1 0 30724 0",
-            "buffer 0 10 10 1 0 40",
-            "dropped 1",
-            "hello again",
-            "exec sh",
+            "".to_owned(),
+            "frame 3".into(),
+            "frame".into(),
+            "frame 1 2".into(),
+            format!("buffer 3 10 10 {xr24} 0 40 0"),
+            format!("buffer 0 10 10 {xr24} 0 39 0"),
+            format!("buffer 0 0 10 {xr24} 0 40 0"),
+            format!("buffer 0 7681 10 {xr24} 0 30724 0"),
+            format!("buffer 0 10 10 {xr24} 0 40"),
+            "buffer 0 10 10 1 0 40 0".into(),
+            format!("buffer 0 10 10 {xr24} 0 {} 0", 40 + 64 * 1024 + 1),
+            "dropped 1".into(),
+            "hello again".into(),
+            "exec sh".into(),
         ] {
-            assert_eq!(parse_said(line), None, "{line}");
+            assert_eq!(parse_said(&line), None, "{line}");
         }
     }
 
