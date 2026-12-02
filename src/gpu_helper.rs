@@ -483,6 +483,12 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let (mut reported, mut last_report) = (String::new(), Instant::now() - REPORT_EVERY);
     let mut dropped_reported = String::new();
     let mut natural: Option<(f64, f64)> = None;
+    // The picture's size, decoder and dropped frames, as libmpv reports them. Never asked for
+    // on this thread: asking waits on libmpv's core, which may be waiting for this thread to
+    // draw, and then a frame is lost (a cover's only one, for a start).
+    let mut shown_size = (0.0, 0.0);
+    let mut decoder: Option<&'static str> = None;
+    let (mut decoder_drops, mut late_frames) = (0u64, 0u64);
     let mut first_drawn = false;
     let mut wanted_paused = true;
     let mut told_decoder = false;
@@ -535,7 +541,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 Event::Loaded { video } => {
                     // A new file: its own decoder, size and frames. Not reset at `load`, as the
                     // last file's frame can still be drawn until this one is loaded.
-                    (first_drawn, told_decoder, hardware, natural, owed, drawn_size) = (false, false, false, None, false, None);
+                    (first_drawn, told_decoder, hardware, owed, drawn_size) = (false, false, false, false, None);
                     // The file's tags, once, for a music view.
                     for field in MetaField::ALL {
                         let text = player.get(field.property()).map(|t| clean_meta(&t)).unwrap_or_default();
@@ -553,17 +559,13 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                     }
                 }
                 Event::Failed => say("cantplay"),
-                Event::VideoChanged => {
-                    natural = player.double(c"dwidth").zip(player.double(c"dheight")).filter(|n| n.0 > 0.0 && n.1 > 0.0);
-                    // The buffers are made now, before the first frame is decoded, so making
-                    // them isn't in the way of showing it.
-                    if let Some(natural) = natural {
-                        let size = fit(natural, woken.size);
-                        for (slot, _) in woken.held.iter().enumerate().filter(|(_, held)| !**held) {
-                            prepare(&gpu, &socket, &mut targets, slot, size);
-                        }
-                    }
-                }
+                Event::VideoChanged => {}
+                // Width and height come one at a time: the size is settled after the batch.
+                Event::Width(w) => shown_size.0 = w,
+                Event::Height(h) => shown_size.1 = h,
+                Event::Decoder(name) => decoder = name,
+                Event::DecoderDrops(n) => decoder_drops = n,
+                Event::LateFrames(n) => late_frames = n,
                 Event::Position(at) => state.position = at,
                 Event::Duration(d) => (state.duration, urgent) = (d, true),
                 Event::Paused(p) => (state.paused, urgent) = (p, true),
@@ -574,7 +576,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 // error, so this does: the decoder starts again in software where the picture
                 // stopped, and the video plays on.
                 Event::Ended(true) if falls_back(hardware && !fell_back, state.position, state.duration) => {
-                    (hardware, fell_back, told_decoder) = (false, true, false);
+                    (hardware, fell_back, told_decoder, decoder) = (false, true, false, None);
                     let _ = player.command(&[b"set", b"hwdec", b"no"]);
                     if !wanted_paused {
                         let _ = player.set_paused(false);
@@ -599,6 +601,18 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 Event::Restarted => {
                     urgent = true;
                     owed |= natural.is_some();
+                }
+            }
+        }
+        let now = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
+        if now != natural {
+            natural = now;
+            // The buffers are made now, before the first frame is drawn, so making them isn't
+            // in the way of showing it.
+            if let Some(natural) = natural {
+                let size = fit(natural, woken.size);
+                for (slot, _) in woken.held.iter().enumerate().filter(|(_, held)| !**held) {
+                    prepare(&gpu, &socket, &mut targets, slot, size);
                 }
             }
         }
@@ -636,19 +650,22 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                         let _ = player.set_paused(false);
                     }
                 }
-                if !told_decoder {
-                    told_decoder = true;
-                    let current = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no");
-                    hardware = current.is_some();
-                    say(&format!("decoder {}", current.as_deref().unwrap_or("software")));
-                }
                 next = (slot + 1) % SLOTS;
             }
+        }
+        // Once a frame is on screen and libmpv has said how it's decoding.
+        if first_drawn
+            && !told_decoder
+            && let Some(name) = decoder
+        {
+            told_decoder = true;
+            hardware = name != "software";
+            say(&format!("decoder {name}"));
         }
         let line = state.line();
         if line != reported && (urgent || last_report.elapsed() >= REPORT_EVERY) {
             say(&line);
-            let dropped = format!("dropped {} {}", player.get(c"frame-drop-count").unwrap_or_default(), player.get(c"vo-delayed-frame-count").unwrap_or_default());
+            let dropped = format!("dropped {decoder_drops} {late_frames}");
             if dropped != dropped_reported && parse_said(&dropped).is_some() {
                 say(&dropped);
                 dropped_reported = dropped;

@@ -66,6 +66,7 @@ pub struct OpenGlDrmParamsV2 {
 }
 
 pub const FORMAT_NONE: c_int = 0;
+pub const FORMAT_STRING: c_int = 1;
 pub const FORMAT_FLAG: c_int = 3;
 pub const FORMAT_DOUBLE: c_int = 5;
 
