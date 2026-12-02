@@ -1,0 +1,368 @@
+//! A libmpv player: setting it up, telling it what to do, and hearing what it does.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::ffi::{self, Library};
+use crate::options::{self, Options};
+
+/// What went wrong, in libmpv's words where it gave some.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Load(ffi::LoadError),
+    /// A libmpv call failed: what was being done, and libmpv's reason.
+    Mpv {
+        doing: String,
+        reason: String,
+    },
+    /// A name or value had a zero byte in it, which C strings can't hold.
+    Nul,
+    /// A frame buffer too small for the size asked for, or not aligned as libmpv needs.
+    Buffer,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load(e) => e.fmt(f),
+            Self::Mpv { doing, reason } => write!(f, "{doing}: {reason}"),
+            Self::Nul => write!(f, "a zero byte in a name or value"),
+            Self::Buffer => write!(f, "the frame buffer doesn't fit the size asked for"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<ffi::LoadError> for Error {
+    fn from(e: ffi::LoadError) -> Self {
+        Self::Load(e)
+    }
+}
+
+/// Something the player did. Property changes arrive once on starting to watch them and then
+/// whenever they change, so an app that applies each one is always in step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// A file has been opened. `video` says whether it has a picture to draw: a music file's
+    /// cover art counts when cover art is on.
+    Loaded {
+        video: bool,
+    },
+    /// The file couldn't be played.
+    Failed,
+    /// Seconds from the start.
+    Position(f64),
+    /// Seconds, once it's known.
+    Duration(f64),
+    Paused(bool),
+    /// 0 to 100.
+    Volume(f64),
+    Muted(bool),
+    /// `true` once it has stopped on its last frame, and `false` when it leaves it.
+    Ended(bool),
+    /// The picture's size or format changed, the first frame included.
+    VideoChanged,
+    /// Playing again after loading or a seek.
+    Restarted,
+    /// The player is shutting down.
+    Shutdown,
+}
+
+/// The properties every app watches, by the number libmpv hands back with each change.
+const WATCHED: &[(&CStr, c_int)] = &[
+    (c"time-pos", ffi::FORMAT_DOUBLE),
+    (c"duration", ffi::FORMAT_DOUBLE),
+    (c"pause", ffi::FORMAT_FLAG),
+    (c"volume", ffi::FORMAT_DOUBLE),
+    (c"mute", ffi::FORMAT_FLAG),
+    (c"eof-reached", ffi::FORMAT_FLAG),
+];
+
+type Wakeup = Box<dyn Fn() + Send + Sync>;
+
+/// The handle itself. It's destroyed when the last owner goes, so a render context, which
+/// holds one, is always freed before it.
+pub(crate) struct Core {
+    pub(crate) lib: &'static Library,
+    pub(crate) handle: ffi::Handle,
+    /// Only one thread may wait for events at a time, and an event's data lasts until the
+    /// next wait, so waiting and reading happen under this.
+    events: Mutex<()>,
+    /// Every wakeup callback ever set, kept until the handle is gone, as libmpv may still be
+    /// running one when it's replaced. Boxed twice so libmpv's pointer, to the inner box, stays
+    /// put when the list grows.
+    #[allow(clippy::vec_box)]
+    wakeups: Mutex<Vec<Box<Wakeup>>>,
+}
+
+// SAFETY: libmpv's client API may be called from any thread, and the one call that mustn't
+// run on two at once, waiting for events, is behind `events`.
+unsafe impl Send for Core {}
+// SAFETY: as above.
+unsafe impl Sync for Core {}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        // SAFETY: the handle is live and nothing else owns it. Every render context held an
+        // `Arc` of this, so they've all been freed. After this, no callback runs.
+        unsafe { (self.lib.terminate_destroy)(self.handle) };
+    }
+}
+
+/// A libmpv player. Cheap to clone: every clone is the same player, and it stops when the
+/// last one is dropped.
+#[derive(Clone)]
+pub struct Player {
+    pub(crate) core: Arc<Core>,
+}
+
+impl Player {
+    /// A player set up with `options` and the colour settings for its path, watching the
+    /// properties behind `Event`. Nothing is loaded yet.
+    pub fn new(options: &Options) -> Result<Self, Error> {
+        let lib = Library::get()?;
+        // SAFETY: no preconditions, and the result is checked.
+        let handle = unsafe { (lib.create)() };
+        if handle.is_null() {
+            return Err(Error::Mpv { doing: "starting libmpv".into(), reason: "out of memory".into() });
+        }
+        let core = Core { lib, handle, events: Mutex::new(()), wakeups: Mutex::new(Vec::new()) };
+        for (name, value) in options.pairs() {
+            core.set_option(name, value)?;
+        }
+        // Best effort from here: each of these only matters on a libmpv that has it.
+        for (name, value) in options::colour(options.render) {
+            let _ = core.set_option(name, value);
+        }
+        for name in options::BUILT_IN_SCRIPTS {
+            let _ = core.set_option(name, "no");
+        }
+        // SAFETY: a live handle, initialized once.
+        let code = unsafe { (lib.initialize)(handle) };
+        if code < 0 {
+            return Err(Error::Mpv { doing: "starting libmpv".into(), reason: lib.describe(code) });
+        }
+        for (i, (name, format)) in WATCHED.iter().enumerate() {
+            // SAFETY: a live handle, a terminated name and a format libmpv knows.
+            let code = unsafe { (lib.observe_property)(handle, i as u64 + 1, name.as_ptr(), *format) };
+            if code < 0 {
+                return Err(Error::Mpv { doing: format!("watching {}", name.to_string_lossy()), reason: lib.describe(code) });
+            }
+        }
+        Ok(Self { core: Arc::new(core) })
+    }
+
+    /// Runs a command, such as `["seek", "5", "relative"]`. Each word is passed as it is,
+    /// so a file name needs no quoting.
+    pub fn command(&self, words: &[&[u8]]) -> Result<(), Error> {
+        let owned = words.iter().map(|w| CString::new(*w).map_err(|_| Error::Nul)).collect::<Result<Vec<_>, _>>()?;
+        let mut pointers: Vec<*const c_char> = owned.iter().map(|w| w.as_ptr()).chain([std::ptr::null()]).collect();
+        // SAFETY: a live handle and a null-terminated list of strings that outlive the call.
+        let code = unsafe { (self.core.lib.command)(self.core.handle, pointers.as_mut_ptr()) };
+        if code < 0 {
+            let doing = words.iter().map(|w| String::from_utf8_lossy(w)).collect::<Vec<_>>().join(" ");
+            return Err(Error::Mpv { doing, reason: self.core.lib.describe(code) });
+        }
+        Ok(())
+    }
+
+    /// Opens a file, in place of whatever was playing.
+    pub fn load(&self, path: &Path) -> Result<(), Error> {
+        self.command(&[b"loadfile", path.as_os_str().as_bytes()])
+    }
+
+    /// Opens a file this process has open, for a player that can't see the file system.
+    pub fn load_fd(&self, fd: RawFd) -> Result<(), Error> {
+        self.command(&[b"loadfile", format!("fd://{fd}").as_bytes()])
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<(), Error> {
+        self.set_flag(c"pause", paused)
+    }
+
+    /// Plays, from the start if it had stopped on its last frame: what a play button does.
+    pub fn play(&self) -> Result<(), Error> {
+        if self.flag(c"eof-reached") == Some(true) {
+            self.command(&[b"seek", b"0", b"absolute"])?;
+        }
+        self.set_paused(false)
+    }
+
+    pub fn seek_by(&self, seconds: f64) -> Result<(), Error> {
+        self.command(&[b"seek", format!("{seconds:.3}").as_bytes(), b"relative"])
+    }
+
+    pub fn seek_to(&self, seconds: f64) -> Result<(), Error> {
+        self.command(&[b"seek", format!("{:.3}", seconds.max(0.0)).as_bytes(), b"absolute"])
+    }
+
+    /// To a share of the way through, from 0 to 1.
+    pub fn seek_to_fraction(&self, fraction: f64) -> Result<(), Error> {
+        self.command(&[b"seek", format!("{:.3}", fraction.clamp(0.0, 1.0) * 100.0).as_bytes(), b"absolute-percent"])
+    }
+
+    /// 0 to 100.
+    pub fn set_volume(&self, volume: f64) -> Result<(), Error> {
+        self.set_double(c"volume", volume.clamp(0.0, 100.0))
+    }
+
+    pub fn set_muted(&self, muted: bool) -> Result<(), Error> {
+        self.set_flag(c"mute", muted)
+    }
+
+    /// A property as text, or `None` if it isn't available now.
+    pub fn get(&self, name: &CStr) -> Option<String> {
+        // SAFETY: a live handle and a terminated name. libmpv's string is copied, then freed
+        // as it asks.
+        unsafe {
+            let raw = (self.core.lib.get_property_string)(self.core.handle, name.as_ptr());
+            if raw.is_null() {
+                return None;
+            }
+            let text = CStr::from_ptr(raw).to_string_lossy().into_owned();
+            (self.core.lib.free)(raw as *mut c_void);
+            Some(text)
+        }
+    }
+
+    pub fn double(&self, name: &CStr) -> Option<f64> {
+        let mut value = 0.0f64;
+        // SAFETY: a live handle, and a double for a double.
+        let code = unsafe { (self.core.lib.get_property)(self.core.handle, name.as_ptr(), ffi::FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void) };
+        (code >= 0).then_some(value)
+    }
+
+    pub fn flag(&self, name: &CStr) -> Option<bool> {
+        let mut value: c_int = 0;
+        // SAFETY: a live handle, and an int for a flag.
+        let code = unsafe { (self.core.lib.get_property)(self.core.handle, name.as_ptr(), ffi::FORMAT_FLAG, &mut value as *mut c_int as *mut c_void) };
+        (code >= 0).then_some(value != 0)
+    }
+
+    fn set_flag(&self, name: &CStr, value: bool) -> Result<(), Error> {
+        let mut value = c_int::from(value);
+        // SAFETY: a live handle, and an int for a flag.
+        let code = unsafe { (self.core.lib.set_property)(self.core.handle, name.as_ptr(), ffi::FORMAT_FLAG, &mut value as *mut c_int as *mut c_void) };
+        self.check(code, name)
+    }
+
+    fn set_double(&self, name: &CStr, mut value: f64) -> Result<(), Error> {
+        // SAFETY: a live handle, and a double for a double.
+        let code = unsafe { (self.core.lib.set_property)(self.core.handle, name.as_ptr(), ffi::FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void) };
+        self.check(code, name)
+    }
+
+    fn check(&self, code: c_int, name: &CStr) -> Result<(), Error> {
+        if code < 0 {
+            return Err(Error::Mpv { doing: format!("setting {}", name.to_string_lossy()), reason: self.core.lib.describe(code) });
+        }
+        Ok(())
+    }
+
+    /// Calls `wake` whenever there are events to read, from one of libmpv's threads. It
+    /// should only wake the thread that reads them. It replaces any earlier one.
+    pub fn on_wakeup(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let boxed: Box<Wakeup> = Box::new(Box::new(wake));
+        let data = &*boxed as *const Wakeup as *mut c_void;
+        let mut wakeups = self.core.wakeups.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live handle. `data` points into a box kept until the handle is destroyed.
+        unsafe { (self.core.lib.set_wakeup_callback)(self.core.handle, Some(call_wakeup), data) };
+        wakeups.push(boxed);
+    }
+
+    /// The next event if there is one, without waiting.
+    pub fn next_event(&self) -> Option<Event> {
+        self.wait_event(Duration::ZERO)
+    }
+
+    /// The next event, waiting up to `timeout` for one. Events this crate has no use for are
+    /// skipped.
+    pub fn wait_event(&self, timeout: Duration) -> Option<Event> {
+        let _reading = self.core.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wait = timeout.as_secs_f64();
+        loop {
+            // SAFETY: a live handle, and only this thread is waiting, by the lock.
+            let event = unsafe { &*(self.core.lib.wait_event)(self.core.handle, wait) };
+            if event.id == ffi::EVENT_NONE {
+                return None;
+            }
+            // An event was there, so anything after it is already queued.
+            wait = 0.0;
+            // SAFETY: the event and its data are libmpv's until the next wait, and are only
+            // read here, under the lock.
+            if let Some(found) = unsafe { self.translate(event) } {
+                return Some(found);
+            }
+        }
+    }
+
+    /// # Safety
+    /// `event` must be the one libmpv just returned, read before the next wait.
+    unsafe fn translate(&self, event: &ffi::Event) -> Option<Event> {
+        match event.id {
+            ffi::EVENT_SHUTDOWN => Some(Event::Shutdown),
+            ffi::EVENT_FILE_LOADED => Some(Event::Loaded { video: self.get(c"vid").is_some_and(|v| v != "no") }),
+            ffi::EVENT_END_FILE => {
+                // SAFETY: an end-file event's data is an end-file struct, as the caller says.
+                let end = unsafe { &*(event.data as *const ffi::EventEndFile) };
+                (end.reason == ffi::END_FILE_ERROR).then_some(Event::Failed)
+            }
+            ffi::EVENT_VIDEO_RECONFIG => Some(Event::VideoChanged),
+            ffi::EVENT_PLAYBACK_RESTART => Some(Event::Restarted),
+            ffi::EVENT_PROPERTY_CHANGE => {
+                // SAFETY: a property event's data is a property struct, as the caller says.
+                let property = unsafe { &*(event.data as *const ffi::EventProperty) };
+                // `None` while a property isn't available, such as the duration before a file
+                // is open. That's left as it was.
+                if property.data.is_null() || property.format == ffi::FORMAT_NONE {
+                    return None;
+                }
+                let index = usize::try_from(event.userdata).ok()?.checked_sub(1)?;
+                let (_, format) = WATCHED.get(index)?;
+                if property.format != *format {
+                    return None;
+                }
+                // SAFETY: the format says what the data is, and it was checked above.
+                let (double, flag) = unsafe {
+                    match *format {
+                        ffi::FORMAT_DOUBLE => (*(property.data as *const f64), false),
+                        _ => (0.0, *(property.data as *const c_int) != 0),
+                    }
+                };
+                let number = || double.is_finite().then_some(double.max(0.0));
+                match index {
+                    0 => number().map(Event::Position),
+                    1 => number().map(Event::Duration),
+                    2 => Some(Event::Paused(flag)),
+                    3 => number().map(|v| Event::Volume(v.min(100.0))),
+                    4 => Some(Event::Muted(flag)),
+                    5 => Some(Event::Ended(flag)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+unsafe extern "C" fn call_wakeup(data: *mut c_void) {
+    // SAFETY: `data` is a `Wakeup` that `on_wakeup` keeps alive until the handle is destroyed.
+    unsafe { (*(data as *const Wakeup))() };
+}
+
+impl Core {
+    pub(crate) fn set_option(&self, name: &str, value: &str) -> Result<(), Error> {
+        let (cname, cvalue) = (CString::new(name).map_err(|_| Error::Nul)?, CString::new(value).map_err(|_| Error::Nul)?);
+        // SAFETY: a live handle that hasn't been initialized, which is when mpv takes options.
+        let code = unsafe { (self.lib.set_option_string)(self.handle, cname.as_ptr(), cvalue.as_ptr()) };
+        if code < 0 {
+            return Err(Error::Mpv { doing: format!("setting {name}={value}"), reason: self.lib.describe(code) });
+        }
+        Ok(())
+    }
+}

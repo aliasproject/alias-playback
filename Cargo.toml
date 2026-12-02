@@ -1,0 +1,29 @@
+[package]
+name = "alias-playback"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "libmpv playback for Alias View, Gannet and Nitrate: one wrapper, one set of colour settings, and tests that prove the colours"
+publish = false
+
+[dependencies]
+# dlopen for libmpv, and the system calls a helper player needs (dup2, close_range, prctl).
+libc = "0.2.191"
+# memfd, mmap, pipes and poll for a helper player's frames and messages.
+rustix = { version = "1.1.6", features = ["fs", "mm", "pipe", "event", "process"] }
+
+# The colour tests and the helper test pick their own main, so they can run a copy of
+# themselves as a helper player.
+[[test]]
+name = "colour"
+harness = false
+
+[[test]]
+name = "helper"
+harness = false
+
+[dev-dependencies]
+# The helper test's cancel signal, an eventfd, as an app's would be.
+rustix = { version = "1.1.6", features = ["event"] }
+# The GPU colour bench opens EGL at run time, as the crate opens libmpv.
+libc = "0.2.191"

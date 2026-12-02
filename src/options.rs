@@ -1,0 +1,199 @@
+//! How every app's player is set up, and the colour settings for each way of drawing.
+//!
+//! The apps differ in only a few choices (where frames are drawn, hardware decoding, sound,
+//! cover art), so those are fields, and everything else is the same for all of them.
+
+/// Where frames are drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderPath {
+    /// libmpv's software renderer, into memory the app gives it: Gannet's jailed preview.
+    Cpu,
+    /// libmpv's OpenGL renderer, into the app's framebuffer: Nitrate.
+    Gpu,
+}
+
+/// Whether to decode on the graphics card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hwdec {
+    Off,
+    /// NVDEC, VA-API or V4L2 where the card and the file allow, and the CPU where they don't.
+    Auto,
+}
+
+/// Where sound goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Audio {
+    /// Sound is decoded and thrown away, so timing is the same, and no sound server is opened.
+    Off,
+    PipeWire,
+    /// PipeWire's PulseAudio socket, or PulseAudio itself. A jail can hand a player this one
+    /// socket and nothing else.
+    Pulse,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub render: RenderPath,
+    pub hwdec: Hwdec,
+    pub audio: Audio,
+    /// Show a music file's embedded cover art as its picture. Pictures in files beside it are
+    /// never looked for: a jailed player can't see them, and the rest shouldn't differ.
+    pub cover_art: bool,
+    /// Start paused. Gannet's preview starts paused until it knows the file has a picture, so
+    /// a sound-only file doesn't play for a moment first.
+    pub start_paused: bool,
+}
+
+impl Options {
+    /// A software-rendered player with no hardware decoding: Gannet's preview.
+    pub const fn cpu() -> Self {
+        Self { render: RenderPath::Cpu, hwdec: Hwdec::Off, audio: Audio::Off, cover_art: false, start_paused: true }
+    }
+
+    /// Every option, name and value, in the order they're set.
+    pub fn pairs(&self) -> Vec<(&'static str, &'static str)> {
+        let mut pairs = BASE.to_vec();
+        pairs.push(("hwdec", hwdec_value(self.render, self.hwdec)));
+        pairs.push(("ao", audio_value(self.audio)));
+        pairs.push(("audio-display", if self.cover_art { "embedded-first" } else { "no" }));
+        pairs.push(("pause", if self.start_paused { "yes" } else { "no" }));
+        pairs
+    }
+}
+
+/// The value of `hwdec` for a path: the methods to try, in order, before the CPU. The
+/// software renderer can only draw frames that are in memory, so it gets the copy-back ones.
+///
+/// Named rather than libmpv's `auto-safe`, which also tries VDPAU. On NVIDIA, VDPAU accepts
+/// H.264 4:4:4, which the card can't decode, then fails every frame without falling back to
+/// the CPU, so the video never starts (the GPU colour bench found it). NVDEC turns it down
+/// properly. Vulkan decoding is left out as libmpv's `auto-safe` leaves it out.
+fn hwdec_value(render: RenderPath, hwdec: Hwdec) -> &'static str {
+    match (hwdec, render) {
+        (Hwdec::Off, _) => "no",
+        (Hwdec::Auto, RenderPath::Cpu) => "nvdec-copy,vaapi-copy,v4l2m2m-copy",
+        (Hwdec::Auto, RenderPath::Gpu) => "nvdec,vaapi,nvdec-copy,vaapi-copy,v4l2m2m-copy",
+    }
+}
+
+fn audio_value(audio: Audio) -> &'static str {
+    match audio {
+        Audio::Off => "null",
+        Audio::PipeWire => "pipewire",
+        Audio::Pulse => "pulse",
+    }
+}
+
+/// The same for every app.
+const BASE: &[(&str, &str)] = &[
+    // Nothing of the user's mpv setup, or left over from last time.
+    ("config", "no"),
+    ("load-scripts", "no"),
+    ("load-auto-profiles", "no"),
+    ("resume-playback", "no"),
+    ("save-position-on-quit", "no"),
+    // Only the one file: no looking for files beside it, or for streams online.
+    ("sub-auto", "no"),
+    ("sid", "no"),
+    ("audio-file-auto", "no"),
+    ("cover-art-auto", "no"),
+    ("ytdl", "no"),
+    // The app has the controls, so no terminal, key bindings or on-screen display.
+    ("terminal", "no"),
+    ("input-default-bindings", "no"),
+    ("input-builtin-bindings", "no"),
+    ("osc", "no"),
+    ("osd-level", "0"),
+    ("vo", "libmpv"),
+    // A video ends on its last frame, paused, instead of closing, in every app. The player
+    // stays alive with nothing loaded too, so the app's controls keep working.
+    ("idle", "yes"),
+    ("keep-open", "yes"),
+    ("keep-open-pause", "yes"),
+    ("volume-max", "100"),
+];
+
+/// mpv's built-in scripts, for a window and an on-screen display these players don't have.
+/// Each is an interpreter they have no use for, and Lua's compiler asks for executable
+/// memory, which a jail's filter rightly refuses. Not every version has all of them, so an
+/// unknown one is skipped.
+pub const BUILT_IN_SCRIPTS: &[&str] = &["load-stats-overlay", "load-console", "load-osd-console", "load-commands", "load-select", "load-positioning", "load-context-menu"];
+
+/// The colour settings, for every app at once. The colour tests (`tests/colour.rs`) prove
+/// each path draws a clip's patches within two steps of the colours they were made from.
+///
+/// These are set after the rest, and a libmpv that doesn't know one only loses that fix.
+pub fn colour(render: RenderPath) -> &'static [(&'static str, &'static str)] {
+    match render {
+        // The software renderer's converter, zimg, lifts the darks of a video tagged with the
+        // sRGB transfer (ALI-2418: Tarnished's #121C24 drew as #1D282F). Labelling every
+        // picture BT.1886 before it's converted fixes that, and the other SDR tags come out
+        // the same either way, which the colour tests check. Turning zimg off would fix it
+        // too, but swscale works on one thread: about ten times as long a frame on x86_64
+        // and two to three times on an M1, too slow for 4K.
+        RenderPath::Cpu => &[("vf", "format=gamma=bt.1886")],
+        // The GPU renderer draws every SDR tag correctly as it is.
+        RenderPath::Gpu => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(options: &Options, name: &str) -> Option<&'static str> {
+        options.pairs().into_iter().rev().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn every_app_stops_on_the_last_frame() {
+        for render in [RenderPath::Cpu, RenderPath::Gpu] {
+            let options = Options { render, ..Options::cpu() };
+            assert_eq!(value(&options, "keep-open"), Some("yes"));
+            assert_eq!(value(&options, "keep-open-pause"), Some("yes"));
+            assert_eq!(value(&options, "idle"), Some("yes"));
+        }
+    }
+
+    #[test]
+    fn nothing_of_the_users_mpv_is_read() {
+        let options = Options::cpu();
+        for (name, expected) in [("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("sub-auto", "no"), ("cover-art-auto", "no"), ("audio-file-auto", "no")] {
+            assert_eq!(value(&options, name), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_software_renderer_only_gets_frames_in_memory() {
+        let cpu = Options { hwdec: Hwdec::Auto, ..Options::cpu() };
+        assert!(value(&cpu, "hwdec").unwrap().split(',').all(|method| method.ends_with("-copy")));
+        let gpu = Options { render: RenderPath::Gpu, ..cpu };
+        assert!(value(&gpu, "hwdec").unwrap().starts_with("nvdec,vaapi,"));
+        for options in [cpu, gpu] {
+            assert!(!value(&options, "hwdec").unwrap().contains("vdpau"), "VDPAU stalls on what it can't decode");
+        }
+        assert_eq!(value(&Options::cpu(), "hwdec"), Some("no"));
+    }
+
+    #[test]
+    fn no_sound_opens_no_sound_server() {
+        let options = Options::cpu();
+        assert_eq!(value(&options, "ao"), Some("null"));
+        let pipewire = Options { audio: Audio::PipeWire, ..options };
+        assert_eq!(value(&pipewire, "ao"), Some("pipewire"));
+    }
+
+    #[test]
+    fn cover_art_only_when_asked_and_only_from_the_file() {
+        assert_eq!(value(&Options::cpu(), "audio-display"), Some("no"));
+        let music = Options { cover_art: true, ..Options::cpu() };
+        assert_eq!(value(&music, "audio-display"), Some("embedded-first"));
+        assert_eq!(value(&music, "cover-art-auto"), Some("no"));
+    }
+
+    #[test]
+    fn the_srgb_fix_is_only_on_the_software_path() {
+        assert_eq!(colour(RenderPath::Cpu), &[("vf", "format=gamma=bt.1886")]);
+        assert!(colour(RenderPath::Gpu).is_empty());
+    }
+}

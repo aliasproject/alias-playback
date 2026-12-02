@@ -1,0 +1,60 @@
+# Runs on the org's self-hosted home runners, which take private repositories (GitHub's
+# hosted runners are for the open-source ones). Their host has no Rust and no sudo, so the
+# job runs in an Arch container, where aliasOS's packages are built: the libmpv and FFmpeg
+# here are the ones aliasOS ships. The runner runs as uid 1001 and cleans the workspace
+# before the next job; it can't remove what root left there, so the job ends by handing it
+# back.
+#
+# The colour tests run on libmpv's software renderer, which needs no graphics card. The GPU
+# renderer's run (`examples/colour-gpu.rs`) is a bench step on the desktop and the M1.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A PR's runs share a group, so a new push cancels the one it supersedes.
+# Each push to main has a group of its own, so every commit gets a result.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The job runs pull request code as root on shared runners: the token reads only.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt, clippy, tests and colour tests
+    runs-on: [self-hosted, home]
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      # git before checkout, or checkout falls back to a tarball. FFmpeg makes the test clips
+      # (libx264, libx265, libvpx and libaom come with Arch's), and mpv brings libmpv.
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm --needed git rust gcc pkgconf mpv ffmpeg >/dev/null
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .ci/cargo/registry
+            target
+          key: check-${{ hashFiles('Cargo.lock') }}
+          restore-keys: check-
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: CARGO_HOME="$PWD/.ci/cargo" cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo test (the colour tests print a table of every case)
+        run: CARGO_HOME="$PWD/.ci/cargo" cargo test --locked
+      - name: Hand the workspace back to the runner user
+        if: always()
+        run: chown -R 1001:1001 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
