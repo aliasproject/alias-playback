@@ -461,10 +461,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                     // them isn't in the way of showing it.
                     if let Some(natural) = natural {
                         let size = fit(natural, woken.size);
-                        for slot in 0..SLOTS {
-                            if !woken.held[slot] {
-                                prepare(&gpu, &socket, &mut targets, slot, size);
-                            }
+                        for (slot, _) in woken.held.iter().enumerate().filter(|(_, held)| !**held) {
+                            prepare(&gpu, &socket, &mut targets, slot, size);
                         }
                     }
                 }
