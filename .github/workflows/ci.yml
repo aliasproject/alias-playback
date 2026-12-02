@@ -1,9 +1,6 @@
-# Runs on the org's self-hosted home runners, which take private repositories (GitHub's
-# hosted runners are for the open-source ones). Their host has no Rust and no sudo, so the
-# job runs in an Arch container, where aliasOS's packages are built: the libmpv and FFmpeg
-# here are the ones aliasOS ships. The runner runs as uid 1001 and cleans the workspace
-# before the next job; it can't remove what root left there, so the job ends by handing it
-# back.
+# Runs on GitHub's hosted runners, as the org's other open-source repositories do (the home
+# runners take private ones only), in an Arch container, where aliasOS's packages are built:
+# the libmpv and FFmpeg here are the ones aliasOS ships.
 #
 # The colour tests run on libmpv's software renderer, which needs no graphics card. The GPU
 # renderer's run (`examples/colour-gpu.rs`) is a bench step on the desktop and the M1.
@@ -21,7 +18,7 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The job runs pull request code as root on shared runners: the token reads only.
+# The jobs run pull request code: the token reads only.
 permissions:
   contents: read
 
@@ -31,7 +28,7 @@ env:
 jobs:
   check:
     name: fmt, clippy, tests and colour tests
-    runs-on: [self-hosted, home]
+    runs-on: ubuntu-24.04
     container: archlinux:latest
     timeout-minutes: 30
     steps:
@@ -55,6 +52,3 @@ jobs:
         run: CARGO_HOME="$PWD/.ci/cargo" cargo clippy --all-targets --locked -- -D warnings
       - name: cargo test (the colour tests print a table of every case)
         run: CARGO_HOME="$PWD/.ci/cargo" cargo test --locked
-      - name: Hand the workspace back to the runner user
-        if: always()
-        run: chown -R 1001:1001 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
