@@ -59,27 +59,69 @@ pub fn arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> 
     args
 }
 
-/// bubblewrap's arguments for a GPU helper: the jail every player gets, plus the graphics
-/// card's device files, which drawing and decoding on it need. That's the drivers' attack
-/// surface too, which Mike accepted for this (2026-12-02).
-pub fn gpu_arguments(executable: &Path) -> Vec<String> {
+/// bubblewrap's arguments for a GPU helper on a card made by `vendor`: the jail every player
+/// gets, plus that card's device files, which drawing and decoding on it need, and nothing
+/// for any other maker. That's the drivers' attack surface too, which Mike accepted for this
+/// (2026-12-02).
+pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor) -> Vec<String> {
     let mut args = arguments(executable, None);
     let run = args.len() - 2;
-    let mut devices = vec!["--dev-bind".to_owned(), "/dev/dri".to_owned(), "/dev/dri".to_owned()];
-    // NVIDIA's driver has its own device files beside the DRM ones.
-    for name in ["nvidiactl", "nvidia0", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"] {
-        devices.extend(["--dev-bind-try".to_owned(), format!("/dev/{name}"), format!("/dev/{name}")]);
-    }
+    let mut grants = vec!["--dev-bind".to_owned(), "/dev/dri".to_owned(), "/dev/dri".to_owned()];
     // Drivers find the card's details in /sys.
-    devices.extend(["--ro-bind".to_owned(), "/sys".to_owned(), "/sys".to_owned()]);
-    // NVIDIA's decoder (CUDA) won't start without /proc. The jail leaves /proc out because
-    // writing /proc/self/mem changes code without asking for executable memory; with it in,
-    // the helper's Landlock rules refuse opening anything outside /dev for writing.
-    if Path::new("/dev/nvidiactl").exists() {
-        devices.extend(["--proc".to_owned(), "/proc".to_owned()]);
+    grants.extend(["--ro-bind".to_owned(), "/sys".to_owned(), "/sys".to_owned()]);
+    if vendor == crate::options::Vendor::Nvidia {
+        // NVIDIA's driver has its own device files beside the DRM ones.
+        for name in ["nvidiactl", "nvidia0", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"] {
+            grants.extend(["--dev-bind-try".to_owned(), format!("/dev/{name}"), format!("/dev/{name}")]);
+        }
+        // NVDEC (CUDA) won't start without /proc. It's a fresh one for the jail's own process
+        // namespace (`--unshare-all` includes PIDs), so it shows only the jail. The helper's
+        // `lock_down_gpu_helper` keeps /proc/self/mem from being written.
+        grants.extend(["--proc".to_owned(), "/proc".to_owned()]);
     }
-    args.splice(run..run, devices);
+    args.splice(run..run, grants);
     args
+}
+
+/// What a GPU helper's `lock_down` should do: Landlock lets it open files for writing only
+/// under /dev, and seccomp refuses the system calls that write another process's or its own
+/// memory from outside (`ptrace`, `process_vm_writev` and their kin). With /proc in the jail
+/// for NVIDIA, that keeps code from being changed through /proc/self/mem or those calls.
+pub fn lock_down_gpu_helper() -> bool {
+    forbid_writes_outside(&[Path::new("/dev")]) && forbid_memory_writes()
+}
+
+/// A seccomp filter that refuses, with `EPERM`, the system calls that reach into a process's
+/// memory: `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd` and `kcmp`.
+/// Everything else is allowed: libmpv and the drivers need a lot.
+pub fn forbid_memory_writes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    const ARCH: u32 = 0xC000_003E;
+    #[cfg(target_arch = "aarch64")]
+    const ARCH: u32 = 0xC000_00B7;
+    const LD_W_ABS: u16 = 0x20;
+    const JEQ_K: u16 = 0x15;
+    const RET_K: u16 = 0x06;
+    const ALLOW: u32 = 0x7fff_0000;
+    const KILL: u32 = 0x8000_0000;
+    const ERRNO: u32 = 0x0005_0000;
+    const NR: u32 = 0;
+    const ARCH_OFFSET: u32 = 4;
+    let refused = [libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_process_vm_writev, libc::SYS_pidfd_getfd, libc::SYS_kcmp];
+    let stmt = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
+    let jump = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: JEQ_K, jt, jf, k };
+    let mut program = vec![stmt(LD_W_ABS, ARCH_OFFSET), jump(ARCH, 1, 0), stmt(RET_K, KILL), stmt(LD_W_ABS, NR)];
+    let count = refused.len();
+    for (i, call) in refused.iter().enumerate() {
+        // To the refusal after the rest of the checks, or on to the next.
+        program.push(jump(*call as u32, (count - i) as u8, 0));
+    }
+    program.push(stmt(RET_K, ALLOW));
+    program.push(stmt(RET_K, ERRNO | libc::EPERM as u32));
+    let filter = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
+    // SAFETY: no new privileges, as seccomp asks of an unprivileged process, and a valid
+    // program that outlives the call.
+    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &filter as *const libc::sock_fprog) == 0 }
 }
 
 /// The command that runs this program jailed with `helper_arg`, ready for `helper::start`.
@@ -189,6 +231,49 @@ mod tests {
         assert_eq!(undeleted(dir.join("gone (deleted)")), None, "no new file: nothing bubblewrap can bind");
         assert_eq!(undeleted(new.clone()), Some(new));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_nvidia_gets_proc_and_its_devices() {
+        use crate::options::Vendor;
+        for vendor in [Vendor::Nvidia, Vendor::Amd, Vendor::Intel, Vendor::Apple, Vendor::Other] {
+            let text = gpu_arguments(Path::new("/opt/app"), vendor).join(" ");
+            let nvidia = vendor == Vendor::Nvidia;
+            assert_eq!(text.contains("--proc /proc"), nvidia, "{vendor:?}");
+            assert_eq!(text.contains("/dev/nvidia"), nvidia, "{vendor:?}");
+            assert!(text.contains("--dev-bind /dev/dri /dev/dri") && text.contains("--unshare-all"), "{vendor:?}");
+            assert!(!text.contains("/dev/video"), "no camera or other V4L2 devices");
+            assert!(text.ends_with("-- /playback-helper"), "{vendor:?}");
+        }
+    }
+
+    /// In a child process, as seccomp can't be lifted once on.
+    #[test]
+    fn after_the_filter_memory_writing_calls_are_refused() {
+        // SAFETY: the child only makes system calls and exits.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            let on = forbid_memory_writes();
+            let errno = || std::io::Error::last_os_error().raw_os_error();
+            // SAFETY: calls that must fail; their arguments are never used if refused.
+            let ptrace = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) } == -1 && errno() == Some(libc::EPERM);
+            let mut byte = 0u8;
+            let local = libc::iovec { iov_base: &mut byte as *mut u8 as *mut _, iov_len: 1 };
+            let remote = libc::iovec { iov_base: &mut byte as *mut u8 as *mut _, iov_len: 1 };
+            // SAFETY: as above; writing this process's own byte to itself if it weren't refused.
+            let vm_write = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) } == -1 && errno() == Some(libc::EPERM);
+            let still_works = unsafe { libc::getpid() } > 0;
+            // SAFETY: leaving the forked child without running the parent's destructors.
+            unsafe { libc::_exit(i32::from(on) | i32::from(ptrace) << 1 | i32::from(vm_write) << 2 | i32::from(still_works) << 3) };
+        }
+        let mut status = 0;
+        // SAFETY: waiting for our own child.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        let bits = libc::WEXITSTATUS(status);
+        assert_eq!(bits & 1, 1, "the filter went on");
+        assert_eq!(bits & 2, 2, "ptrace refused");
+        assert_eq!(bits & 4, 4, "process_vm_writev refused");
+        assert_eq!(bits & 8, 8, "other calls still allowed");
     }
 
     /// In a child process, as Landlock can't be lifted once on.

@@ -223,7 +223,8 @@ fn main() -> ExitCode {
         eprintln!("can't make {}: {e}", dir.display());
         return ExitCode::FAILURE;
     }
-    println!("\n{} colour cases, GPU renderer on {}, tolerance {TOLERANCE} steps:\n", cases.len(), gl.renderer);
+    let vendor = alias_playback::gpu::first_render_node().map_or(alias_playback::Vendor::Other, |node| alias_playback::gpu::vendor(&node));
+    println!("\n{} colour cases, GPU renderer on {} ({vendor:?}), tolerance {TOLERANCE} steps:\n", cases.len(), gl.renderer);
     let (mut failed, mut skipped) = (0, 0);
     for case in &cases {
         let name = case.name();
@@ -249,7 +250,9 @@ fn main() -> ExitCode {
         let mut problems = Vec::new();
         // The GPU renderer with and without hardware decoding, and the software renderer with
         // it, which CI can't try.
-        for (mode, render, hwdec) in [("GPU", RenderPath::Gpu, Hwdec::Off), ("GPU hwdec", RenderPath::Gpu, Hwdec::Auto), ("CPU hwdec", RenderPath::Cpu, Hwdec::Auto)] {
+        // Hardware decoding the way this card's maker does it, as a jailed player would.
+        let hwdec = Hwdec::For(vendor);
+        for (mode, render, hwdec) in [("GPU", RenderPath::Gpu, Hwdec::Off), ("GPU hwdec", RenderPath::Gpu, hwdec), ("CPU hwdec", RenderPath::Cpu, hwdec)] {
             let played = match render {
                 RenderPath::Gpu => play(&gl, &clip, hwdec),
                 RenderPath::Cpu => play_cpu(&clip, (WIDTH, HEIGHT), hwdec, true),

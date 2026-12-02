@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use alias_playback::gpu::first_render_node;
 use alias_playback::gpu_helper::{self, SLOTS, Said};
-use alias_playback::{Audio, Hwdec, Options, RenderPath, jail};
+use alias_playback::{Audio, Hwdec, Options, RenderPath, Vendor, jail};
 use rustix::event::{PollFd, PollFlags, poll};
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
@@ -37,9 +37,16 @@ struct App {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some(HELPER_ARG) {
-        let hwdec = if args.get(1).map(String::as_str) == Some("hwdec") { Hwdec::Auto } else { Hwdec::Off };
+        let hwdec = match args.get(1).map(String::as_str) {
+            Some("nvidia") => Hwdec::For(Vendor::Nvidia),
+            Some("amd") => Hwdec::For(Vendor::Amd),
+            Some("intel") => Hwdec::For(Vendor::Intel),
+            Some("apple") => Hwdec::For(Vendor::Apple),
+            Some("other") => Hwdec::For(Vendor::Other),
+            _ => Hwdec::Off,
+        };
         let options = Options { render: RenderPath::Gpu, hwdec, audio: Audio::Off, cover_art: false, start_paused: true };
-        gpu_helper::run(&args[2..], &options, 6, || jail::forbid_writes_outside(&[std::path::Path::new("/dev")]));
+        gpu_helper::run(&args[2..], &options, 6, jail::lock_down_gpu_helper);
     }
     let file = args.first().expect("a file to play").clone();
     let flag = |name: &str| args.iter().any(|a| a == name);
@@ -62,18 +69,28 @@ fn main() {
         queue.blocking_dispatch(&mut app).expect("configure");
     }
 
+    let node = first_render_node().expect("a render node");
+    let vendor = alias_playback::gpu::vendor(&node);
     let exe = jail::own_exe().expect("own path");
     let mut command = if flag("--jail") {
         let mut command = Command::new("bwrap");
-        command.args(jail::gpu_arguments(&exe)).arg(HELPER_ARG);
+        command.args(jail::gpu_arguments(&exe, vendor)).arg(HELPER_ARG);
         command
     } else {
         let mut command = Command::new(&exe);
         command.arg(HELPER_ARG);
         command
     };
-    command.arg(if flag("--hwdec") { "hwdec" } else { "software" });
-    let node = first_render_node().expect("a render node");
+    // The card's maker, found at run time: the helper decodes the way that maker's cards do,
+    // and its jail lets through only that maker's devices.
+    let name = match vendor {
+        Vendor::Nvidia => "nvidia",
+        Vendor::Amd => "amd",
+        Vendor::Intel => "intel",
+        Vendor::Apple => "apple",
+        Vendor::Other => "other",
+    };
+    command.arg(if flag("--hwdec") { name } else { "software" });
     let started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size).expect("the helper");
     let helper_pid = started.child.id();
     let socket = started.socket;

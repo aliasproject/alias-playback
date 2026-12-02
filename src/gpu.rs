@@ -433,6 +433,20 @@ pub fn first_render_node() -> Result<OwnedFd, String> {
     Err("no render node".into())
 }
 
+/// Who made the card behind a render node, from /sys.
+pub fn vendor(node: &OwnedFd) -> crate::options::Vendor {
+    // SAFETY: a zeroed stat is valid, and the descriptor is live.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(node.as_raw_fd(), &mut stat) } != 0 {
+        return crate::options::Vendor::Other;
+    }
+    let (major, minor) = (libc::major(stat.st_rdev), libc::minor(stat.st_rdev));
+    let device = format!("/sys/dev/char/{major}:{minor}/device");
+    let pci = std::fs::read_to_string(format!("{device}/vendor")).ok().and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok());
+    let driver = std::fs::read_link(format!("{device}/driver")).ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+    crate::options::Vendor::from_sys(pci, &driver)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
