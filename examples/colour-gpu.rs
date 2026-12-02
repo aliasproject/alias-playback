@@ -217,7 +217,7 @@ fn play_helper(reader: &alias_playback::gpu::Gpu, clip: &Path, vendor: alias_pla
     command.args(alias_playback::jail::gpu_arguments(&exe, vendor)).arg(HELPER_ARG).arg(if hwdec { format!("{vendor:?}") } else { "software".into() });
     let node = alias_playback::gpu::first_render_node()?;
     let file = std::fs::File::open(clip).map_err(|e| e.to_string())?;
-    let mut started = gpu_helper::start(command, file, node, (WIDTH as u32, HEIGHT as u32)).map_err(|e| e.to_string())?;
+    let mut started = gpu_helper::start(command, file, node, (WIDTH as u32, HEIGHT as u32), false).map_err(|e| e.to_string())?;
     let mut buffers: Vec<Option<(Said, std::os::fd::OwnedFd)>> = vec![None, None, None];
     let mut pixels = None;
     let result = loop {
