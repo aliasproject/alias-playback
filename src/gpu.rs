@@ -51,6 +51,7 @@ pub const GL_RGBA8: i32 = 0x8058;
 
 type Ptr = *mut c_void;
 
+#[derive(Clone, Copy)]
 struct Gbm {
     create_device: unsafe extern "C" fn(c_int) -> Ptr,
     device_destroy: unsafe extern "C" fn(Ptr),
@@ -64,6 +65,7 @@ struct Gbm {
     bo_get_modifier: unsafe extern "C" fn(Ptr) -> u64,
 }
 
+#[derive(Clone, Copy)]
 struct Egl {
     get_proc_address: unsafe extern "C" fn(*const c_char) -> Ptr,
     get_platform_display: unsafe extern "C" fn(u32, Ptr, *const isize) -> Ptr,
@@ -118,6 +120,43 @@ macro_rules! lookup {
             std::mem::transmute(found)
         }
     }};
+}
+
+/// What `Gpu::new` has made so far, released on any early return. Disarmed with `into_parts`
+/// once `new` has nothing left that can fail.
+struct Setup {
+    gbm: Gbm,
+    egl: Egl,
+    device: Ptr,
+    /// Null until `eglInitialize` has succeeded.
+    display: Ptr,
+    /// Null until a context exists.
+    context: Ptr,
+}
+
+impl Setup {
+    fn into_parts(self) -> (Ptr, Ptr, Ptr) {
+        let parts = (self.device, self.display, self.context);
+        std::mem::forget(self);
+        parts
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        // SAFETY: whatever of this device, display and context was made, released once, in
+        // the reverse order of making.
+        unsafe {
+            if !self.display.is_null() {
+                (self.egl.make_current)(self.display, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+                if !self.context.is_null() {
+                    (self.egl.destroy_context)(self.display, self.context);
+                }
+                (self.egl.terminate)(self.display);
+            }
+            (self.gbm.device_destroy)(self.device);
+        }
+    }
 }
 
 /// A card, with an OpenGL context current on the thread that made it.
@@ -193,17 +232,22 @@ impl Gpu {
             query_modifiers: lookup!(proc, "eglQueryDmaBufModifiersEXT"),
         };
         // SAFETY of the block: EGL and GBM calls with their headers' types, results checked.
-        let (device, display, context) = unsafe {
+        // `setup` frees what's made if a step fails, here or in the lookups below.
+        let mut setup = unsafe {
             let device = (gbm.create_device)(node.as_raw_fd());
             if device.is_null() {
                 return Err("GBM can't open the card".into());
             }
-            let display = (egl.get_platform_display)(EGL_PLATFORM_GBM_KHR, device, [EGL_NONE as isize].as_ptr());
+            Setup { gbm, egl, device, display: std::ptr::null_mut(), context: std::ptr::null_mut() }
+        };
+        // SAFETY of the block: as above.
+        unsafe {
+            let display = (egl.get_platform_display)(EGL_PLATFORM_GBM_KHR, setup.device, [EGL_NONE as isize].as_ptr());
             let (mut major, mut minor) = (0, 0);
             if display.is_null() || (egl.initialize)(display, &mut major, &mut minor) == 0 {
-                (gbm.device_destroy)(device);
                 return Err("EGL can't use the card".into());
             }
+            setup.display = display;
             let extensions = CStr::from_ptr((egl.query_string)(display, EGL_EXTENSIONS)).to_string_lossy().into_owned();
             for needed in ["EGL_EXT_image_dma_buf_import", "EGL_EXT_image_dma_buf_import_modifiers", "EGL_KHR_surfaceless_context"] {
                 if !extensions.split(' ').any(|e| e == needed) {
@@ -226,11 +270,14 @@ impl Gpu {
                     break;
                 }
             }
-            if context.is_null() || (egl.make_current)(display, std::ptr::null_mut(), std::ptr::null_mut(), context) == 0 {
+            if context.is_null() {
                 return Err("EGL won't make an OpenGL context".into());
             }
-            (device, display, context)
-        };
+            setup.context = context;
+            if (egl.make_current)(display, std::ptr::null_mut(), std::ptr::null_mut(), context) == 0 {
+                return Err("EGL won't make an OpenGL context".into());
+            }
+        }
         let gl = Gl {
             gen_textures: lookup!(proc, "glGenTextures"),
             delete_textures: lookup!(proc, "glDeleteTextures"),
@@ -252,6 +299,7 @@ impl Gpu {
             let name = (gl.get_string)(GL_RENDERER);
             if name.is_null() { "unknown".into() } else { CStr::from_ptr(name).to_string_lossy().into_owned() }
         };
+        let (device, display, context) = setup.into_parts();
         Ok(Self { gbm, egl, gl, device, display, context, _node: node, renderer })
     }
 
@@ -401,12 +449,19 @@ impl Gpu {
             (self.gl.gen_framebuffers)(1, &mut fbo);
             (self.gl.bind_framebuffer)(GL_FRAMEBUFFER, fbo);
             (self.gl.framebuffer_texture)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+            // An incomplete framebuffer reads nothing, and the zeroed buffer would pass for black.
+            let complete = (self.gl.check_framebuffer)(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             let mut rgba = vec![0u8; width as usize * height as usize * 4];
-            (self.gl.pixel_store)(GL_PACK_ALIGNMENT, 1);
-            (self.gl.read_pixels)(0, 0, width as i32, height as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_mut_ptr() as Ptr);
+            if complete {
+                (self.gl.pixel_store)(GL_PACK_ALIGNMENT, 1);
+                (self.gl.read_pixels)(0, 0, width as i32, height as i32, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_mut_ptr() as Ptr);
+            }
             (self.gl.delete_framebuffers)(1, &fbo);
             (self.gl.delete_textures)(1, &texture);
             (self.egl.destroy_image)(self.display, image);
+            if !complete {
+                return Err("the dmabuf can't be read from".into());
+            }
             Ok(rgba.as_chunks::<4>().0.iter().map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])).collect())
         }
     }
