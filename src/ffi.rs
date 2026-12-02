@@ -72,6 +72,9 @@ pub const FORMAT_DOUBLE: c_int = 5;
 
 pub const EVENT_NONE: c_int = 0;
 pub const EVENT_SHUTDOWN: c_int = 1;
+pub const EVENT_GET_PROPERTY_REPLY: c_int = 3;
+pub const EVENT_SET_PROPERTY_REPLY: c_int = 4;
+pub const EVENT_COMMAND_REPLY: c_int = 5;
 pub const EVENT_END_FILE: c_int = 7;
 pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_VIDEO_RECONFIG: c_int = 17;
@@ -136,6 +139,9 @@ pub struct Library {
     pub error_string: unsafe extern "C" fn(c_int) -> *const c_char,
     pub set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     pub command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
+    pub command_async: unsafe extern "C" fn(Handle, u64, *mut *const c_char) -> c_int,
+    pub set_property_async: unsafe extern "C" fn(Handle, u64, *const c_char, c_int, *mut c_void) -> c_int,
+    pub get_property_async: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
     pub set_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     pub get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     pub get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
@@ -198,6 +204,9 @@ impl Library {
             error_string: sym!("mpv_error_string"),
             set_option_string: sym!("mpv_set_option_string"),
             command: sym!("mpv_command"),
+            command_async: sym!("mpv_command_async"),
+            set_property_async: sym!("mpv_set_property_async"),
+            get_property_async: sym!("mpv_get_property_async"),
             set_property: sym!("mpv_set_property"),
             get_property: sym!("mpv_get_property"),
             get_property_string: sym!("mpv_get_property_string"),
