@@ -402,6 +402,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     // libmpv starts while the card's OpenGL does: the two take about 50 and 110 ms.
     let began = Instant::now();
     let options = Options { start_paused: true, ..*options };
+    // The hardware decoding asked for, to go back to after a file falls back to software.
+    let hwdec = options.pairs().into_iter().find(|(name, _)| *name == "hwdec").map_or("no", |(_, value)| value);
     let starting = std::thread::spawn(move || Player::new(&options));
     let Ok(gpu) = Gpu::new(node) else { std::process::exit(EXIT_CANT_PLAY) };
     let gpu_ready = began.elapsed();
@@ -457,8 +459,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                             shared.size = (w.clamp(1, MAX_W), h.clamp(1, MAX_H));
                         }
                     }
-                    // Only the first: a second file before the first is loaded waits its turn.
-                    Some("load") if fds.len() == 1 && shared.file.is_none() => shared.file = fds.pop(),
+                    // The newest file chosen: one still waiting to be loaded is dropped for it.
+                    Some("load") if fds.len() == 1 => shared.file = fds.pop(),
                     _ => shared.commands.push(text.clone()),
                 }
             });
@@ -495,10 +497,14 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             std::process::exit(0);
         }
         if let Some(file) = woken.file {
+            // Hardware decoding again, if the last file fell back to software.
+            if fell_back {
+                let _ = player.command(&[b"set", b"hwdec", hwdec.as_bytes()]);
+            }
+            fell_back = false;
             if player.load_fd(file.as_raw_fd()).is_err() {
                 say("cantplay");
             }
-            (hardware, fell_back) = (false, false);
             files = [Some(file), files[0].take()];
         }
         for command in &woken.commands {
@@ -527,7 +533,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             match event {
                 Event::Shutdown => std::process::exit(0),
                 Event::Loaded { video } => {
-                    first_drawn = false;
+                    // A new file: its own decoder, size and frames. Not reset at `load`, as the
+                    // last file's frame can still be drawn until this one is loaded.
+                    (first_drawn, told_decoder, hardware, natural, owed, drawn_size) = (false, false, false, None, false, None);
                     // The file's tags, once, for a music view.
                     for field in MetaField::ALL {
                         let text = player.get(field.property()).map(|t| clean_meta(&t)).unwrap_or_default();
@@ -581,7 +589,17 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                         say(&format!("log timing: finishing a frame took {:.2} ms on average over {} frames", finishing.0.as_secs_f64() * 1000.0 / f64::from(finishing.1), finishing.1));
                     }
                 }
-                Event::Restarted => urgent = true,
+                // libmpv gives up waiting for a frame to be drawn after a while (200 ms) and
+                // stops flagging it as new, though it's still the one on screen. That happens
+                // when this thread is held up in a call that waits on libmpv's core while the
+                // core waits on this thread: a cover's one frame comes at once, while
+                // `VideoChanged` asks for the size. Once playback (re)starts, the current
+                // frame is drawn whatever the flag says, so a lost wake-up can't leave the
+                // picture undrawn and the player paused for good.
+                Event::Restarted => {
+                    urgent = true;
+                    owed |= natural.is_some();
+                }
             }
         }
         // Drawn before the state is reported, so the last frame reaches the app before it

@@ -120,8 +120,8 @@ pub fn lock_down_gpu_helper() -> bool {
 
 /// A seccomp filter that refuses, with `EPERM`, the system calls that reach into a process's
 /// memory (`ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`) and those
-/// that make or join namespaces or mount (`mount`, `umount2`, `unshare`, `setns`,
-/// `pivot_root`, and `clone` with any `CLONE_NEW*` flag). `clone3` gets `ENOSYS`, as under
+/// that make or join namespaces or mount (`mount` and the newer mount API, `umount2`,
+/// `unshare`, `setns`, `pivot_root`, and `clone` with any `CLONE_NEW*` flag). `clone3` gets `ENOSYS`, as under
 /// Flatpak: its flags are in memory, where seccomp can't look, and libc then falls back to
 /// `clone`. On x86-64, x32 system calls are refused too, as they'd get past the numbers here.
 /// Everything else is allowed: libmpv and the drivers need a lot.
@@ -161,6 +161,17 @@ pub fn forbid_memory_writes() -> bool {
         libc::SYS_unshare,
         libc::SYS_setns,
         libc::SYS_pivot_root,
+        // The newer mount API, which makes a filesystem (a procfs too) with no `mount` call.
+        libc::SYS_fsopen,
+        libc::SYS_fsconfig,
+        libc::SYS_fsmount,
+        libc::SYS_fspick,
+        libc::SYS_move_mount,
+        libc::SYS_open_tree,
+        libc::SYS_mount_setattr,
+        // open_tree_attr (Linux 6.15), which libc doesn't name yet: the same number on x86-64
+        // and aarch64, as every call from 424 on is.
+        467,
     ];
     let stmt = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
     let jump = |code: u16, k: u32, jt: usize, jf: usize| libc::sock_filter { code, jt: jt as u8, jf: jf as u8, k };
