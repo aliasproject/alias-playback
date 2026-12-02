@@ -21,7 +21,9 @@ impl Vendor {
     /// From the PCI vendor number and the kernel driver's name in /sys.
     pub fn from_sys(pci_vendor: Option<u32>, driver: &str) -> Self {
         match (pci_vendor, driver) {
-            (Some(0x10de), _) | (_, "nvidia") => Self::Nvidia,
+            // NVIDIA's own driver only. nouveau has no NVDEC, and its jail mustn't get /proc.
+            (_, "nvidia") => Self::Nvidia,
+            (Some(0x10de), _) => Self::Other,
             (Some(0x1002), _) | (_, "amdgpu" | "radeon") => Self::Amd,
             (Some(0x8086), _) | (_, "i915" | "xe") => Self::Intel,
             (_, "asahi") => Self::Apple,
@@ -223,6 +225,7 @@ mod tests {
             assert!(methods.split(',').all(|m| m.ends_with("-copy")), "the CPU path copies back");
         }
         assert_eq!(Vendor::from_sys(Some(0x10de), "nvidia"), Vendor::Nvidia);
+        assert_eq!(Vendor::from_sys(Some(0x10de), "nouveau"), Vendor::Other, "no NVDEC, no /proc");
         assert_eq!(Vendor::from_sys(Some(0x1002), "amdgpu"), Vendor::Amd);
         assert_eq!(Vendor::from_sys(Some(0x8086), "i915"), Vendor::Intel);
         assert_eq!(Vendor::from_sys(None, "asahi"), Vendor::Apple);
