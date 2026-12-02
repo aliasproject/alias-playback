@@ -79,9 +79,13 @@ pub fn arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> 
 pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor, sound_socket: Option<&Path>) -> Vec<String> {
     let mut args = arguments(executable, sound_socket);
     let run = args.len() - 2;
-    // No new user namespaces inside: one would give back the privileges the jail drops, enough
-    // to mount a procfs of its own and reach /proc/self/mem with no /proc granted.
-    let mut grants = vec!["--unshare-user".to_owned(), "--disable-userns".to_owned()];
+    // A user namespace of the jail's own. The helper's seccomp filter (`forbid_memory_writes`)
+    // keeps it from making another inside: one would give back the privileges the jail drops,
+    // enough to mount a procfs of its own and reach /proc/self/mem with no /proc granted.
+    // bubblewrap's `--disable-userns` would do the same, but it writes
+    // /proc/sys/user/max_user_namespaces, which is read-only in an LXC container, so the jail
+    // wouldn't start in one.
+    let mut grants = vec!["--unshare-user".to_owned()];
     grants.extend(["--dev-bind".to_owned(), "/dev/dri".to_owned(), "/dev/dri".to_owned()]);
     // Drivers find the card's details in /sys.
     grants.extend(["--ro-bind".to_owned(), "/sys".to_owned(), "/sys".to_owned()]);
@@ -117,7 +121,9 @@ pub fn lock_down_gpu_helper() -> bool {
 /// A seccomp filter that refuses, with `EPERM`, the system calls that reach into a process's
 /// memory (`ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`) and those
 /// that make or join namespaces or mount (`mount`, `umount2`, `unshare`, `setns`,
-/// `pivot_root`).
+/// `pivot_root`, and `clone` with any `CLONE_NEW*` flag). `clone3` gets `ENOSYS`, as under
+/// Flatpak: its flags are in memory, where seccomp can't look, and libc then falls back to
+/// `clone`. On x86-64, x32 system calls are refused too, as they'd get past the numbers here.
 /// Everything else is allowed: libmpv and the drivers need a lot.
 pub fn forbid_memory_writes() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -126,12 +132,22 @@ pub fn forbid_memory_writes() -> bool {
     const ARCH: u32 = 0xC000_00B7;
     const LD_W_ABS: u16 = 0x20;
     const JEQ_K: u16 = 0x15;
+    const JGE_K: u16 = 0x35;
+    const JSET_K: u16 = 0x45;
     const RET_K: u16 = 0x06;
     const ALLOW: u32 = 0x7fff_0000;
     const KILL: u32 = 0x8000_0000;
     const ERRNO: u32 = 0x0005_0000;
     const NR: u32 = 0;
     const ARCH_OFFSET: u32 = 4;
+    // The low half of the first argument, `clone`'s flags, on a little-endian machine.
+    const ARG0_LOW: u32 = 16;
+    // x32's system calls share x86-64's architecture number, with this bit set.
+    const X32_BIT: u32 = 0x4000_0000;
+    let x32 = cfg!(target_arch = "x86_64");
+    // Every namespace `clone` can make. CLONE_NEWTIME is left out: in `clone` that bit is part
+    // of the exit signal, and only `unshare` and `clone3` take it, which are refused whole.
+    const NEW_NAMESPACES: u32 = (libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWUSER | libc::CLONE_NEWPID | libc::CLONE_NEWNET) as u32;
     // Writing a process's memory from outside, and the ways to a filesystem of one's own
     // (a procfs with /proc/self/mem in it), as Gannet's player filter refuses.
     let refused = [
@@ -147,14 +163,33 @@ pub fn forbid_memory_writes() -> bool {
         libc::SYS_pivot_root,
     ];
     let stmt = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
-    let jump = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: JEQ_K, jt, jf, k };
-    let mut program = vec![stmt(LD_W_ABS, ARCH_OFFSET), jump(ARCH, 1, 0), stmt(RET_K, KILL), stmt(LD_W_ABS, NR)];
-    let count = refused.len();
-    for (i, call) in refused.iter().enumerate() {
-        // To the refusal after the rest of the checks, or on to the next.
-        program.push(jump(*call as u32, (count - i) as u8, 0));
+    let jump = |code: u16, k: u32, jt: usize, jf: usize| libc::sock_filter { code, jt: jt as u8, jf: jf as u8, k };
+    let mut program = vec![stmt(LD_W_ABS, ARCH_OFFSET), jump(JEQ_K, ARCH, 1, 0), stmt(RET_K, KILL), stmt(LD_W_ABS, NR)];
+    // The checks, then the endings they jump to: allow, ENOSYS, clone's flags, and EPERM.
+    let checks = usize::from(x32) + refused.len() + 2;
+    let allow = program.len() + checks;
+    let (no_such_call, clone_flags, eperm) = (allow + 1, allow + 2, allow + 5);
+    // A jump's targets count from the instruction after it.
+    let to = |target: usize, from: usize| target - from - 1;
+    if x32 {
+        let at = program.len();
+        program.push(jump(JGE_K, X32_BIT, to(eperm, at), 0));
     }
+    for call in refused {
+        let at = program.len();
+        program.push(jump(JEQ_K, call as u32, to(eperm, at), 0));
+    }
+    let at = program.len();
+    program.push(jump(JEQ_K, libc::SYS_clone3 as u32, to(no_such_call, at), 0));
+    let at = program.len();
+    program.push(jump(JEQ_K, libc::SYS_clone as u32, to(clone_flags, at), 0));
+    debug_assert_eq!(program.len(), allow);
     program.push(stmt(RET_K, ALLOW));
+    program.push(stmt(RET_K, ERRNO | libc::ENOSYS as u32));
+    program.push(stmt(LD_W_ABS, ARG0_LOW));
+    program.push(jump(JSET_K, NEW_NAMESPACES, 1, 0));
+    program.push(stmt(RET_K, ALLOW));
+    debug_assert_eq!(program.len(), eperm);
     program.push(stmt(RET_K, ERRNO | libc::EPERM as u32));
     let filter = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
     // Every thread the process already has gets it too (TSYNC), not just this one.
@@ -283,33 +318,80 @@ mod tests {
             assert_eq!(text.contains("--proc /proc"), nvidia, "{vendor:?}");
             assert_eq!(text.contains("/dev/nvidia"), nvidia, "{vendor:?}");
             assert!(text.contains("--dev-bind /dev/dri /dev/dri") && text.contains("--unshare-all"), "{vendor:?}");
+            assert!(text.contains("--unshare-user") && !text.contains("--disable-userns"), "--disable-userns can't start in an LXC container");
             assert!(!text.contains("/dev/video"), "no camera or other V4L2 devices");
             assert!(text.ends_with("-- /playback-helper"), "{vendor:?}");
             assert!(!text.contains("PULSE_SERVER") && !text.contains("pipewire"), "no socket, no sound");
             let with_sound = gpu_arguments(Path::new("/opt/app"), vendor, Some(Path::new("/run/user/1000/pulse/native"))).join(" ");
             assert!(with_sound.contains("--ro-bind /run/user/1000/pulse/native /sound-server") && with_sound.contains("--setenv PULSE_SERVER unix:/sound-server"), "{vendor:?}");
-            assert!(with_sound.contains("--disable-userns") && with_sound.ends_with("-- /playback-helper"), "sound loosens nothing else: {vendor:?}");
+            assert!(with_sound.contains("--unshare-user") && with_sound.ends_with("-- /playback-helper"), "sound loosens nothing else: {vendor:?}");
+            assert_eq!(
+                with_sound.replace(" --ro-bind /run/user/1000/pulse/native /sound-server --setenv PULSE_SERVER unix:/sound-server", ""),
+                text,
+                "sound adds the socket and nothing else: {vendor:?}"
+            );
             assert!(!with_sound.contains("pipewire-0"), "PipeWire's own socket is never bound");
         }
     }
 
-    /// The GPU jail itself, with `unshare` standing in for the helper: it can't make a user
-    /// namespace. Skipped where bubblewrap or user namespaces aren't available (CI's
-    /// containers), as it says.
+    /// The GPU jail with the helper's filter on, with this test program standing in for the
+    /// helper: `in_the_gpu_jail` below runs inside it. Skipped where bubblewrap or user
+    /// namespaces aren't available (CI's containers), as it says.
     #[test]
     fn the_gpu_jail_cant_make_a_user_namespace() {
-        let unshare = Path::new("/usr/bin/unshare");
         let can_jail = Command::new("bwrap").args(["--unshare-user", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success());
-        if !can_jail || !unshare.exists() {
+        if !can_jail || !Path::new("/usr/bin/unshare").exists() {
             eprintln!("skipped: no bubblewrap with user namespaces here");
             return;
         }
-        let args = gpu_arguments(unshare, crate::options::Vendor::Other, None);
-        let inside = Command::new("bwrap").args(&args).args(["--user", "true"]).status().expect("bubblewrap");
-        assert!(!inside.success(), "a new user namespace was made inside the jail");
-        // The same command outside the jail works, so the refusal is the jail's.
-        let outside = Command::new(unshare).args(["--user", "true"]).status().expect("unshare");
-        assert!(outside.success());
+        // With sound too: the sound socket's bind loosens nothing. A plain file stands in for
+        // the socket, as bubblewrap binds any file.
+        let socket = std::env::temp_dir().join(format!("alias-playback-sound-{}", std::process::id()));
+        std::fs::write(&socket, b"").unwrap();
+        for sound in [None, Some(socket.as_path())] {
+            let args = gpu_arguments(&std::env::current_exe().expect("own path"), crate::options::Vendor::Other, sound);
+            let inside = Command::new("bwrap").args(&args).args(["--ignored", "--exact", "jail::tests::in_the_gpu_jail", "--test-threads=1", "--nocapture"]).output().expect("bubblewrap");
+            let said = String::from_utf8_lossy(&inside.stdout);
+            assert!(inside.status.success() && said.contains("1 passed"), "inside the jail, sound {sound:?}:\n{said}{}", String::from_utf8_lossy(&inside.stderr));
+        }
+        std::fs::remove_file(socket).unwrap();
+    }
+
+    /// Run inside the GPU jail by `the_gpu_jail_cant_make_a_user_namespace`. The jail alone lets
+    /// a user namespace be made (since it can't use `--disable-userns`); the filter stops it,
+    /// whichever way it's asked for.
+    #[test]
+    #[ignore = "runs inside the GPU jail, from the_gpu_jail_cant_make_a_user_namespace"]
+    fn in_the_gpu_jail() {
+        assert!(Path::new(JAILED_SELF).exists(), "only inside the jail");
+        let unshare_user = || Command::new("/usr/bin/unshare").args(["--user", "true"]).status().expect("unshare").success();
+        assert!(unshare_user(), "before the filter, the jail itself allows a user namespace");
+        assert!(forbid_memory_writes(), "the filter went on");
+        assert!(!unshare_user(), "unshare --user refused");
+        let errno = || std::io::Error::last_os_error().raw_os_error();
+        // SAFETY: clone with no stack works as fork does; a child, if the call isn't refused,
+        // leaves at once.
+        let cloned = unsafe { libc::syscall(libc::SYS_clone, (libc::CLONE_NEWUSER | libc::SIGCHLD) as libc::c_ulong, 0usize, 0usize, 0usize, 0usize) };
+        if cloned == 0 {
+            // SAFETY: leaving the child without running the parent's destructors.
+            unsafe { libc::_exit(0) };
+        }
+        assert!(cloned == -1 && errno() == Some(libc::EPERM), "clone with CLONE_NEWUSER refused");
+        // struct clone_args: flags, pidfd, child_tid, parent_tid, exit_signal, stack,
+        // stack_size, tls.
+        let mut clone_args = [0u64; 8];
+        clone_args[0] = libc::CLONE_NEWUSER as u64;
+        clone_args[4] = libc::SIGCHLD as u64;
+        // SAFETY: a valid clone_args of the size given; a child leaves at once, as above.
+        let cloned = unsafe { libc::syscall(libc::SYS_clone3, clone_args.as_ptr(), size_of_val(&clone_args)) };
+        if cloned == 0 {
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        assert!(cloned == -1 && errno() == Some(libc::ENOSYS), "clone3 says it doesn't exist");
+        // libc falls back from clone3 to clone, so new processes and threads still start.
+        assert!(Command::new("/usr/bin/true").status().expect("true").success(), "processes still start");
+        assert!(std::thread::spawn(|| 1).join().is_ok(), "threads still start");
     }
 
     /// In a child process, as seccomp can't be lifted once on.
@@ -329,6 +411,13 @@ mod tests {
             let vm_write = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) } == -1 && errno() == Some(libc::EPERM);
             // SAFETY: calls that must be refused before they do anything.
             let unshare = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == -1 && errno() == Some(libc::EPERM);
+            // SAFETY: as unshare; a child, if the call isn't refused, leaves at once.
+            let cloned = unsafe { libc::syscall(libc::SYS_clone, (libc::CLONE_NEWNET | libc::SIGCHLD) as libc::c_ulong, 0usize, 0usize, 0usize, 0usize) };
+            if cloned == 0 {
+                // SAFETY: leaving the child without running the parent's destructors.
+                unsafe { libc::_exit(0) };
+            }
+            let unshare = unshare && cloned == -1 && errno() == Some(libc::EPERM);
             let mount = unsafe { libc::mount(c"none".as_ptr(), c"/".as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) } == -1 && errno() == Some(libc::EPERM);
             let still_works = unsafe { libc::getpid() } > 0 && unshare && mount;
             // SAFETY: leaving the forked child without running the parent's destructors.
@@ -341,7 +430,7 @@ mod tests {
         assert_eq!(bits & 1, 1, "the filter went on");
         assert_eq!(bits & 2, 2, "ptrace refused");
         assert_eq!(bits & 4, 4, "process_vm_writev refused");
-        assert_eq!(bits & 8, 8, "unshare and mount refused, and other calls still allowed");
+        assert_eq!(bits & 8, 8, "unshare, clone with CLONE_NEWNET and mount refused, and other calls still allowed");
     }
 
     /// In a child process, as Landlock can't be lifted once on.
