@@ -155,6 +155,16 @@ fn fits(width: u32, height: u32, stride: usize, pixels: &[u8]) -> bool {
         && stride.checked_mul(height as usize).is_some_and(|bytes| bytes <= pixels.len())
 }
 
+/// What libmpv's OpenGL renderer may use for hardware decoding besides OpenGL itself.
+#[derive(Clone, Copy, Debug)]
+pub enum Native {
+    None,
+    /// The app's live `wl_display`.
+    Wayland(*mut c_void),
+    /// A DRM render node, for a player with no display connection, such as a GPU helper.
+    RenderNode(std::os::fd::RawFd),
+}
+
 /// libmpv's OpenGL renderer. The app owns the GL context, and makes it current on the
 /// thread that creates, uses and drops this, which is why it can't move to another thread.
 pub struct GlRender {
@@ -168,16 +178,22 @@ impl GlRender {
     /// # Safety
     /// An OpenGL context must be current on this thread, and stay current whenever this is
     /// used or dropped. `get_proc_address` must find that context's functions given
-    /// `proc_context`. `wl_display`, if given, must be the app's live `wl_display`, which lets
-    /// libmpv use hardware decoding without copying frames back.
-    pub unsafe fn new(player: &Player, get_proc_address: GetProcAddress, proc_context: *mut c_void, wl_display: Option<*mut c_void>) -> Result<Self, Error> {
+    /// `proc_context`. `native` must be live for as long as this is; it's what lets libmpv
+    /// decode on the card without copying frames back (NVDEC needs nothing).
+    pub unsafe fn new(player: &Player, get_proc_address: GetProcAddress, proc_context: *mut c_void, native: Native) -> Result<Self, Error> {
         let mut init = ffi::OpenGlInitParams { get_proc_address: Some(get_proc_address), get_proc_address_ctx: proc_context };
         let mut params = vec![
             ffi::RenderParam { kind: ffi::RENDER_API_TYPE, data: c"opengl".as_ptr() as *mut c_void },
             ffi::RenderParam { kind: ffi::RENDER_OPENGL_INIT_PARAMS, data: &mut init as *mut _ as *mut c_void },
         ];
-        if let Some(display) = wl_display {
-            params.push(ffi::RenderParam { kind: ffi::RENDER_WL_DISPLAY, data: display });
+        let mut drm = ffi::OpenGlDrmParamsV2 { fd: -1, crtc_id: 0, connector_id: 0, atomic_request_ptr: std::ptr::null_mut(), render_fd: -1 };
+        match native {
+            Native::None => {}
+            Native::Wayland(display) => params.push(ffi::RenderParam { kind: ffi::RENDER_WL_DISPLAY, data: display }),
+            Native::RenderNode(fd) => {
+                drm.render_fd = fd;
+                params.push(ffi::RenderParam { kind: ffi::RENDER_DRM_DISPLAY_V2, data: &mut drm as *mut _ as *mut c_void });
+            }
         }
         params.push(ffi::RenderParam { kind: ffi::RENDER_INVALID, data: std::ptr::null_mut() });
         Ok(Self { context: Context::create(player, &mut params)?, _same_thread: std::marker::PhantomData })

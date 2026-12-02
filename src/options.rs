@@ -3,6 +3,36 @@
 //! The apps differ in only a few choices (where frames are drawn, hardware decoding, sound,
 //! cover art), so those are fields, and everything else is the same for all of them.
 
+/// Who made a graphics card, which decides how it decodes video and what a jail must let
+/// through for that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Vendor {
+    /// NVDEC, through CUDA.
+    Nvidia,
+    /// VA-API, through the render node.
+    Amd,
+    Intel,
+    /// The M1's decoder is a V4L2 device; FFmpeg can't use it yet, so this decodes on the CPU.
+    Apple,
+    Other,
+}
+
+impl Vendor {
+    /// From the PCI vendor number and the kernel driver's name in /sys.
+    pub fn from_sys(pci_vendor: Option<u32>, driver: &str) -> Self {
+        match (pci_vendor, driver) {
+            // nouveau has no NVDEC, and its jail mustn't get /proc. An NVIDIA card whose driver
+            // can't be read is taken to run NVIDIA's own.
+            (Some(0x10de), "nouveau") => Self::Other,
+            (Some(0x10de), _) | (_, "nvidia") => Self::Nvidia,
+            (Some(0x1002), _) | (_, "amdgpu" | "radeon") => Self::Amd,
+            (Some(0x8086), _) | (_, "i915" | "xe") => Self::Intel,
+            (_, "asahi") => Self::Apple,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Where frames are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderPath {
@@ -18,6 +48,9 @@ pub enum Hwdec {
     Off,
     /// NVDEC, VA-API or V4L2 where the card and the file allow, and the CPU where they don't.
     Auto,
+    /// Only the method for this card's maker, and the CPU where it can't: what a jailed
+    /// player uses, since its jail only has that maker's devices.
+    For(Vendor),
 }
 
 /// Where sound goes.
@@ -73,6 +106,11 @@ fn hwdec_value(render: RenderPath, hwdec: Hwdec) -> &'static str {
         (Hwdec::Off, _) => "no",
         (Hwdec::Auto, RenderPath::Cpu) => "nvdec-copy,vaapi-copy,v4l2m2m-copy",
         (Hwdec::Auto, RenderPath::Gpu) => "nvdec,vaapi,nvdec-copy,vaapi-copy,v4l2m2m-copy",
+        (Hwdec::For(Vendor::Nvidia), RenderPath::Cpu) => "nvdec-copy",
+        (Hwdec::For(Vendor::Nvidia), RenderPath::Gpu) => "nvdec,nvdec-copy",
+        (Hwdec::For(Vendor::Amd | Vendor::Intel), RenderPath::Cpu) => "vaapi-copy",
+        (Hwdec::For(Vendor::Amd | Vendor::Intel), RenderPath::Gpu) => "vaapi,vaapi-copy",
+        (Hwdec::For(Vendor::Apple | Vendor::Other), _) => "v4l2m2m-copy",
     }
 }
 
@@ -176,6 +214,24 @@ mod tests {
         assert!(value(&cpu, "hwdec").unwrap().split(',').all(|method| method.ends_with("-copy")));
         let gpu = Options { render: RenderPath::Gpu, ..cpu };
         assert!(value(&gpu, "hwdec").unwrap().starts_with("nvdec,vaapi,"));
+        for vendor in [Vendor::Nvidia, Vendor::Amd, Vendor::Intel, Vendor::Apple, Vendor::Other] {
+            let one = Options { hwdec: Hwdec::For(vendor), ..Options::cpu() };
+            let methods = value(&one, "hwdec").unwrap();
+            let expected = match vendor {
+                Vendor::Nvidia => "nvdec",
+                Vendor::Amd | Vendor::Intel => "vaapi",
+                Vendor::Apple | Vendor::Other => "v4l2m2m",
+            };
+            assert!(methods.split(',').all(|m| m.starts_with(expected)), "{vendor:?}: {methods}");
+            assert!(methods.split(',').all(|m| m.ends_with("-copy")), "the CPU path copies back");
+        }
+        assert_eq!(Vendor::from_sys(Some(0x10de), "nvidia"), Vendor::Nvidia);
+        assert_eq!(Vendor::from_sys(Some(0x10de), "nouveau"), Vendor::Other, "no NVDEC, no /proc");
+        assert_eq!(Vendor::from_sys(Some(0x10de), ""), Vendor::Nvidia, "driver not readable");
+        assert_eq!(Vendor::from_sys(Some(0x1002), "amdgpu"), Vendor::Amd);
+        assert_eq!(Vendor::from_sys(Some(0x8086), "i915"), Vendor::Intel);
+        assert_eq!(Vendor::from_sys(None, "asahi"), Vendor::Apple);
+        assert_eq!(Vendor::from_sys(None, "virtio_gpu"), Vendor::Other);
         for options in [cpu, gpu] {
             assert!(!value(&options, "hwdec").unwrap().contains("vdpau"), "VDPAU stalls on what it can't decode");
         }

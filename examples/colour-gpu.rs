@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use alias_playback::{Event, GlRender, Hwdec, Options, Player, RenderPath};
+use alias_playback::{Event, GlRender, Hwdec, Native, Options, Player, RenderPath};
 use clips::{HEIGHT, TOLERANCE, WIDTH, cases, check_the_maths, decoder, make_clip, misses, play_cpu};
 
 type EglDisplay = *mut c_void;
@@ -181,7 +181,7 @@ fn play(gl: &Gl, clip: &Path, hwdec: Hwdec) -> Result<(Vec<u32>, String), String
     let player = Player::new(&options).map_err(|e| e.to_string())?;
     // SAFETY: the context is current on this thread for as long as the renderer lives, and the
     // lookup finds its functions.
-    let mut render = unsafe { GlRender::new(&player, get_proc_address, std::ptr::null_mut(), None) }.map_err(|e| e.to_string())?;
+    let mut render = unsafe { GlRender::new(&player, get_proc_address, std::ptr::null_mut(), Native::None) }.map_err(|e| e.to_string())?;
     // `COLOUR_GPU_LOG=FILE` keeps libmpv's log of the last case run, for a case that fails.
     if let Some(log) = std::env::var_os("COLOUR_GPU_LOG") {
         use std::os::unix::ffi::OsStrExt;
@@ -206,7 +206,53 @@ fn play(gl: &Gl, clip: &Path, hwdec: Hwdec) -> Result<(Vec<u32>, String), String
     Err("no frame within 20 seconds".into())
 }
 
+const HELPER_ARG: &str = "--gpu-helper";
+
+/// The first frame of `clip` as the jailed GPU helper draws it into a dmabuf, read back by
+/// `reader` on this side, as Alias View will show it, and the decoder it used.
+fn play_helper(reader: &alias_playback::gpu::Gpu, clip: &Path, vendor: alias_playback::Vendor, hwdec: bool) -> Result<(Vec<u32>, String), String> {
+    use alias_playback::gpu_helper::{self, Said};
+    let exe = alias_playback::jail::own_exe().map_err(|e| e.to_string())?;
+    let mut command = std::process::Command::new("bwrap");
+    command.args(alias_playback::jail::gpu_arguments(&exe, vendor)).arg(HELPER_ARG).arg(if hwdec { format!("{vendor:?}") } else { "software".into() });
+    let node = alias_playback::gpu::first_render_node()?;
+    let file = std::fs::File::open(clip).map_err(|e| e.to_string())?;
+    let mut started = gpu_helper::start(command, file, node, (WIDTH as u32, HEIGHT as u32), false).map_err(|e| e.to_string())?;
+    let mut buffers: Vec<Option<(Said, std::os::fd::OwnedFd)>> = vec![None, None, None];
+    let mut pixels = None;
+    let result = loop {
+        let Ok(Some((text, mut fds))) = gpu_helper::receive(&started.socket) else { break Err("the helper stopped".to_owned()) };
+        match gpu_helper::parse_said(&text) {
+            Some(said @ Said::Buffer { slot, .. }) if fds.len() == 1 => buffers[slot] = Some((said, fds.remove(0))),
+            Some(Said::Frame { slot }) if pixels.is_none() => {
+                let Some((Said::Buffer { width, height, modifier, stride, offset, .. }, fd)) = &buffers[slot] else { break Err("a frame in no buffer".into()) };
+                let planes = [alias_playback::gpu::Plane { fd: fd.try_clone().map_err(|e| e.to_string())?, stride: *stride, offset: *offset }];
+                pixels = Some(reader.read_dmabuf(*width, *height, *modifier, &planes)?);
+            }
+            Some(Said::Decoder(name)) => break pixels.take().map(|p| (p, name)).ok_or_else(|| "no frame".to_owned()),
+            Some(Said::CantPlay | Said::NoVideo) => break Err(text),
+            _ => {}
+        }
+    };
+    drop(started.socket);
+    let _ = started.child.wait();
+    result
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some(HELPER_ARG) {
+        let hwdec = match args.get(1).map(String::as_str) {
+            Some("Nvidia") => Hwdec::For(alias_playback::Vendor::Nvidia),
+            Some("Amd") => Hwdec::For(alias_playback::Vendor::Amd),
+            Some("Intel") => Hwdec::For(alias_playback::Vendor::Intel),
+            Some("Apple") => Hwdec::For(alias_playback::Vendor::Apple),
+            Some("Other") => Hwdec::For(alias_playback::Vendor::Other),
+            _ => Hwdec::Off,
+        };
+        let options = Options { render: RenderPath::Gpu, hwdec, ..Options::cpu() };
+        alias_playback::gpu_helper::run(&args[2..], &options, 6, alias_playback::jail::lock_down_gpu_helper);
+    }
     check_the_maths();
     let filters: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).collect();
     // SAFETY: this thread keeps the context current until the process ends.
@@ -223,8 +269,25 @@ fn main() -> ExitCode {
         eprintln!("can't make {}: {e}", dir.display());
         return ExitCode::FAILURE;
     }
-    println!("\n{} colour cases, GPU renderer on {}, tolerance {TOLERANCE} steps:\n", cases.len(), gl.renderer);
+    let vendor = alias_playback::gpu::first_render_node().map_or(alias_playback::Vendor::Other, |node| alias_playback::gpu::vendor(&node));
+    println!("\n{} colour cases, GPU renderer on {} ({vendor:?}), tolerance {TOLERANCE} steps:\n", cases.len(), gl.renderer);
     let (mut failed, mut skipped) = (0, 0);
+    // The jailed helper's frames are read back on a thread of their own, with an OpenGL
+    // context of its own on the same card.
+    let (to_reader, clips) = std::sync::mpsc::channel::<(std::path::PathBuf, bool)>();
+    let (to_main, read) = std::sync::mpsc::channel::<Result<(Vec<u32>, String), String>>();
+    std::thread::spawn(move || {
+        let reader = alias_playback::gpu::first_render_node().and_then(alias_playback::gpu::Gpu::new);
+        for (clip, hwdec) in clips {
+            let result = match &reader {
+                Ok(reader) => play_helper(reader, &clip, vendor, hwdec),
+                Err(e) => Err(e.clone()),
+            };
+            if to_main.send(result).is_err() {
+                break;
+            }
+        }
+    });
     for case in &cases {
         let name = case.name();
         let clip = match make_clip(case, &dir) {
@@ -249,10 +312,21 @@ fn main() -> ExitCode {
         let mut problems = Vec::new();
         // The GPU renderer with and without hardware decoding, and the software renderer with
         // it, which CI can't try.
-        for (mode, render, hwdec) in [("GPU", RenderPath::Gpu, Hwdec::Off), ("GPU hwdec", RenderPath::Gpu, Hwdec::Auto), ("CPU hwdec", RenderPath::Cpu, Hwdec::Auto)] {
+        // Hardware decoding the way this card's maker does it, as a jailed player would.
+        let hwdec = Hwdec::For(vendor);
+        let modes = [
+            ("GPU", Some(RenderPath::Gpu), Hwdec::Off),
+            ("GPU hwdec", Some(RenderPath::Gpu), hwdec),
+            ("CPU hwdec", Some(RenderPath::Cpu), hwdec),
+            ("jailed helper", None, Hwdec::Off),
+            ("jailed helper hwdec", None, hwdec),
+        ];
+        for (mode, render, hwdec) in modes {
             let played = match render {
-                RenderPath::Gpu => play(&gl, &clip, hwdec),
-                RenderPath::Cpu => play_cpu(&clip, (WIDTH, HEIGHT), hwdec, true),
+                Some(RenderPath::Gpu) => play(&gl, &clip, hwdec),
+                Some(RenderPath::Cpu) => play_cpu(&clip, (WIDTH, HEIGHT), hwdec, true),
+                // Alias View's own path: a jailed helper's dmabuf, read back on this side.
+                None => to_reader.send((clip.clone(), hwdec != Hwdec::Off)).map_err(|e| e.to_string()).and_then(|()| read.recv().map_err(|e| e.to_string())?),
             };
             match played {
                 Ok((pixels, decoder)) => {

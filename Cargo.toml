@@ -24,6 +24,9 @@ harness = false
 
 [dev-dependencies]
 # The helper test's cancel signal, an eventfd, as an app's would be.
-rustix = { version = "1.1.6", features = ["event"] }
+rustix = { version = "1.1.6", features = ["event", "pipe"] }
 # The GPU colour bench opens EGL at run time, as the crate opens libmpv.
 libc = "0.2.191"
+# The GPU helper prototype's Wayland app (examples/gpu-show.rs), as Alias View uses them.
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "unstable", "staging"] }

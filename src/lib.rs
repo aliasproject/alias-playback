@@ -15,12 +15,14 @@
 //! playback.
 
 pub mod ffi;
+pub mod gpu;
+pub mod gpu_helper;
 pub mod helper;
 pub mod jail;
 pub mod options;
 pub mod player;
 pub mod render;
 
-pub use options::{Audio, Hwdec, Options, RenderPath};
+pub use options::{Audio, Hwdec, Options, RenderPath, Vendor};
 pub use player::{Error, Event, Player};
-pub use render::{GlRender, SwFormat, SwRender};
+pub use render::{GlRender, Native, SwFormat, SwRender};
