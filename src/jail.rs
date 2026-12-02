@@ -75,7 +75,10 @@ pub fn arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> 
 pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor) -> Vec<String> {
     let mut args = arguments(executable, None);
     let run = args.len() - 2;
-    let mut grants = vec!["--dev-bind".to_owned(), "/dev/dri".to_owned(), "/dev/dri".to_owned()];
+    // No new user namespaces inside: one would give back the privileges the jail drops, enough
+    // to mount a procfs of its own and reach /proc/self/mem with no /proc granted.
+    let mut grants = vec!["--unshare-user".to_owned(), "--disable-userns".to_owned()];
+    grants.extend(["--dev-bind".to_owned(), "/dev/dri".to_owned(), "/dev/dri".to_owned()]);
     // Drivers find the card's details in /sys.
     grants.extend(["--ro-bind".to_owned(), "/sys".to_owned(), "/sys".to_owned()]);
     if vendor == crate::options::Vendor::Nvidia {
@@ -108,7 +111,9 @@ pub fn lock_down_gpu_helper() -> bool {
 }
 
 /// A seccomp filter that refuses, with `EPERM`, the system calls that reach into a process's
-/// memory: `ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd` and `kcmp`.
+/// memory (`ptrace`, `process_vm_readv`, `process_vm_writev`, `pidfd_getfd`, `kcmp`) and those
+/// that make or join namespaces or mount (`mount`, `umount2`, `unshare`, `setns`,
+/// `pivot_root`).
 /// Everything else is allowed: libmpv and the drivers need a lot.
 pub fn forbid_memory_writes() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -123,7 +128,20 @@ pub fn forbid_memory_writes() -> bool {
     const ERRNO: u32 = 0x0005_0000;
     const NR: u32 = 0;
     const ARCH_OFFSET: u32 = 4;
-    let refused = [libc::SYS_ptrace, libc::SYS_process_vm_readv, libc::SYS_process_vm_writev, libc::SYS_pidfd_getfd, libc::SYS_kcmp];
+    // Writing a process's memory from outside, and the ways to a filesystem of one's own
+    // (a procfs with /proc/self/mem in it), as Gannet's player filter refuses.
+    let refused = [
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_kcmp,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_pivot_root,
+    ];
     let stmt = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
     let jump = |k: u32, jt: u8, jf: u8| libc::sock_filter { code: JEQ_K, jt, jf, k };
     let mut program = vec![stmt(LD_W_ABS, ARCH_OFFSET), jump(ARCH, 1, 0), stmt(RET_K, KILL), stmt(LD_W_ABS, NR)];
@@ -266,6 +284,25 @@ mod tests {
         }
     }
 
+    /// The GPU jail itself, with `unshare` standing in for the helper: it can't make a user
+    /// namespace. Skipped where bubblewrap or user namespaces aren't available (CI's
+    /// containers), as it says.
+    #[test]
+    fn the_gpu_jail_cant_make_a_user_namespace() {
+        let unshare = Path::new("/usr/bin/unshare");
+        let can_jail = Command::new("bwrap").args(["--unshare-user", "--ro-bind", "/", "/", "true"]).status().is_ok_and(|s| s.success());
+        if !can_jail || !unshare.exists() {
+            eprintln!("skipped: no bubblewrap with user namespaces here");
+            return;
+        }
+        let args = gpu_arguments(unshare, crate::options::Vendor::Other);
+        let inside = Command::new("bwrap").args(&args).args(["--user", "true"]).status().expect("bubblewrap");
+        assert!(!inside.success(), "a new user namespace was made inside the jail");
+        // The same command outside the jail works, so the refusal is the jail's.
+        let outside = Command::new(unshare).args(["--user", "true"]).status().expect("unshare");
+        assert!(outside.success());
+    }
+
     /// In a child process, as seccomp can't be lifted once on.
     #[test]
     fn after_the_filter_memory_writing_calls_are_refused() {
@@ -281,7 +318,10 @@ mod tests {
             let remote = libc::iovec { iov_base: &mut byte as *mut u8 as *mut _, iov_len: 1 };
             // SAFETY: as above; writing this process's own byte to itself if it weren't refused.
             let vm_write = unsafe { libc::process_vm_writev(libc::getpid(), &local, 1, &remote, 1, 0) } == -1 && errno() == Some(libc::EPERM);
-            let still_works = unsafe { libc::getpid() } > 0;
+            // SAFETY: calls that must be refused before they do anything.
+            let unshare = unsafe { libc::unshare(libc::CLONE_NEWUSER) } == -1 && errno() == Some(libc::EPERM);
+            let mount = unsafe { libc::mount(c"none".as_ptr(), c"/".as_ptr(), c"tmpfs".as_ptr(), 0, std::ptr::null()) } == -1 && errno() == Some(libc::EPERM);
+            let still_works = unsafe { libc::getpid() } > 0 && unshare && mount;
             // SAFETY: leaving the forked child without running the parent's destructors.
             unsafe { libc::_exit(i32::from(on) | i32::from(ptrace) << 1 | i32::from(vm_write) << 2 | i32::from(still_works) << 3) };
         }
@@ -292,7 +332,7 @@ mod tests {
         assert_eq!(bits & 1, 1, "the filter went on");
         assert_eq!(bits & 2, 2, "ptrace refused");
         assert_eq!(bits & 4, 4, "process_vm_writev refused");
-        assert_eq!(bits & 8, 8, "other calls still allowed");
+        assert_eq!(bits & 8, 8, "unshare and mount refused, and other calls still allowed");
     }
 
     /// In a child process, as Landlock can't be lifted once on.
