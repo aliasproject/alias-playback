@@ -214,8 +214,8 @@ fn a_file_that_isnt_media_cant_play(dir: &Path) {
     player.wait_for("can't play", |s| (s == Said::CantPlay).then_some(()));
 }
 
-/// After a file is closed there's no position or duration, and the app hears they're back to
-/// 0 rather than keeping the last file's.
+/// After a file is closed there's no position, duration or end, and the app hears they're
+/// cleared rather than keeping the last file's.
 fn the_last_files_position_and_duration_dont_linger(dir: &Path) {
     use alias_playback::{Event, Player, SwRender};
     let player = Player::new(&Options::cpu()).expect("libmpv");
@@ -230,14 +230,20 @@ fn the_last_files_position_and_duration_dont_linger(dir: &Path) {
         }
     }
     assert!(duration > 0.4, "the clip's duration arrived: {duration}");
+    player.set_paused(false).expect("play");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while player.wait_event(Duration::from_millis(50)) != Some(Event::Ended(true)) {
+        assert!(Instant::now() < deadline, "never reached the end");
+    }
     player.command(&[b"stop"]).expect("stop");
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        assert!(Instant::now() < deadline, "never heard the duration go back to 0");
-        if let Some(Event::Duration(d)) = player.wait_event(Duration::from_millis(50))
-            && d == 0.0
-        {
-            break;
+    let (mut duration_cleared, mut end_cleared) = (false, false);
+    while !(duration_cleared && end_cleared) {
+        assert!(Instant::now() < deadline, "duration back to 0: {duration_cleared}, end cleared: {end_cleared}");
+        match player.wait_event(Duration::from_millis(50)) {
+            Some(Event::Duration(0.0)) => duration_cleared = true,
+            Some(Event::Ended(false)) => end_cleared = true,
+            _ => {}
         }
     }
 }

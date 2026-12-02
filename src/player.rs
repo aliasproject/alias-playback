@@ -171,9 +171,11 @@ impl Player {
         Ok(())
     }
 
-    /// Opens a file, in place of whatever was playing.
+    /// Opens a file, in place of whatever was playing. Always as a file: a relative path
+    /// such as `http://host/x` or `edl://...` is a file of that name in the current folder,
+    /// not something for libmpv to fetch or build.
     pub fn load(&self, path: &Path) -> Result<(), Error> {
-        self.command(&[b"loadfile", path.as_os_str().as_bytes()])
+        self.command(&[b"loadfile", as_file(path).as_os_str().as_bytes()])
     }
 
     /// Opens a file this process has open, for a player that can't see the file system.
@@ -319,12 +321,14 @@ impl Player {
                 let property = unsafe { &*(event.data as *const ffi::EventProperty) };
                 let index = usize::try_from(event.userdata).ok()?.checked_sub(1)?;
                 // No data while a property isn't available: no file open, or a file whose
-                // length isn't known. The position and duration go back to 0 then, so the last
-                // file's don't linger; the rest keep their values, which libmpv still has.
+                // length isn't known. The position and duration go back to 0 then, and the end
+                // to not reached, so the last file's don't linger. Pause, volume and mute are
+                // always available.
                 if property.data.is_null() || property.format == ffi::FORMAT_NONE {
                     return match index {
                         0 => Some(Event::Position(0.0)),
                         1 => Some(Event::Duration(0.0)),
+                        5 => Some(Event::Ended(false)),
                         _ => None,
                     };
                 }
@@ -355,6 +359,11 @@ impl Player {
     }
 }
 
+/// `path`, starting with `/` or `./`, which libmpv only ever reads as a file.
+fn as_file(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if path.is_absolute() { std::borrow::Cow::Borrowed(path) } else { std::borrow::Cow::Owned(Path::new(".").join(path)) }
+}
+
 unsafe extern "C" fn call_wakeup(data: *mut c_void) {
     // SAFETY: `data` is a `Wakeup` that `on_wakeup` keeps alive until the handle is destroyed.
     unsafe { (*(data as *const Wakeup))() };
@@ -369,5 +378,18 @@ impl Core {
             return Err(Error::Mpv { doing: format!("setting {name}={value}"), reason: self.lib.describe(code) });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_always_read_as_a_file() {
+        assert_eq!(as_file(Path::new("/v/a.mkv")), Path::new("/v/a.mkv"));
+        assert_eq!(as_file(Path::new("http://host/x")).as_os_str(), "./http://host/x");
+        assert_eq!(as_file(Path::new("edl://a;b")).as_os_str(), "./edl://a;b");
+        assert_eq!(as_file(Path::new("a.mkv")).as_os_str(), "./a.mkv");
     }
 }
