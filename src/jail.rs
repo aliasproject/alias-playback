@@ -27,6 +27,9 @@ pub const RULES: &[(&str, &[&str])] = &[
     ("--symlink", &["usr/lib", "/lib64"]),
     // Finding libraries without this works, but searches every folder for each one.
     ("--ro-bind-try", &["/etc/ld.so.cache", "/etc/ld.so.cache"]),
+    // Debian's alternatives: some libraries are links through here (libblas, which libmpv
+    // needs there). Links only, no settings.
+    ("--ro-bind-try", &["/etc/alternatives", "/etc/alternatives"]),
     ("--dev", &["/dev"]),
     ("--tmpfs", &["/tmp"]),
     // An environment with nothing of the user's in it.
@@ -48,6 +51,12 @@ pub fn arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> 
         args.extend(values.iter().map(|value| (*value).to_owned()));
     };
     for (option, values) in RULES {
+        // Debian and Fedora keep the 64-bit loader in /usr/lib64 (or a link there); Arch keeps
+        // everything in /usr/lib. Point /lib64 at whichever this system has.
+        if *values == ["usr/lib", "/lib64"] && Path::new("/usr/lib64").is_dir() {
+            rule(option, &["usr/lib64", "/lib64"]);
+            continue;
+        }
         rule(option, values);
     }
     rule("--ro-bind", &[&executable.to_string_lossy(), JAILED_SELF]);
@@ -88,8 +97,14 @@ pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor) -> Vec<S
 /// under /dev, and seccomp refuses the system calls that write another process's or its own
 /// memory from outside (`ptrace`, `process_vm_writev` and their kin). With /proc in the jail
 /// for NVIDIA, that keeps code from being changed through /proc/self/mem or those calls.
+///
+/// Landlock is required only when the jail has /proc (NVIDIA), which is what it guards. Some
+/// kernels leave Landlock out (Proxmox's, for one); without /proc the helper still runs there,
+/// with Landlock tried and the seccomp filter required.
 pub fn lock_down_gpu_helper() -> bool {
-    forbid_writes_outside(&[Path::new("/dev")]) && forbid_memory_writes()
+    let landlock = forbid_writes_outside(&[Path::new("/dev")]);
+    let needs_landlock = Path::new("/proc/self/mem").exists();
+    (landlock || !needs_landlock) && forbid_memory_writes()
 }
 
 /// A seccomp filter that refuses, with `EPERM`, the system calls that reach into a process's

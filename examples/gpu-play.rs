@@ -64,7 +64,11 @@ fn main() {
     command.arg(if flag("--hwdec") { name } else { "software" });
     let start = Instant::now();
     let mut started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size).expect("the helper");
-    gpu_helper::send(&started.socket, "play", &[]).expect("play");
+    if gpu_helper::send(&started.socket, "play", &[]).is_err() {
+        // Gone before it could be told to play: say how it ended.
+        println!("the helper ended at once: {:?}", started.child.wait());
+        return;
+    }
     let mut buffers: [Option<(Said, Vec<OwnedFd>)>; SLOTS] = [None, None, None];
     let (mut frames, mut first_frame, mut shown): (u64, Option<f64>, Option<usize>) = (0, None, None);
     let (mut dropped, mut state, mut decoder) = ((0, 0), None, String::from("?"));
@@ -112,7 +116,10 @@ fn main() {
     let (cpu, rss_kb) = usage_below(started.child.id());
     drop(buffers);
     drop(started.socket);
-    let _ = started.child.wait();
+    let status = started.child.wait();
+    if state.is_none_or(|s| !s.ended) {
+        println!("the helper ended before the clip did: {status:?}");
+    }
     let duration = state.map_or(0.0, |s| s.duration);
     println!(
         "{file}: {decoder}, {frames} frames in {wall:.2} s (clip {duration:.2} s), first frame {:.0} ms, dropped {} decoder + {} late, helper CPU {cpu:.2} s, helper peak RSS {} MB",

@@ -266,18 +266,28 @@ impl Gpu {
         // Only layouts OpenGL can draw into, not just sample from, and of those the
         // compositor's if it said.
         let drawable = self.drawable_modifiers();
-        let usable: Vec<u64> = if modifiers.is_empty() { drawable } else { modifiers.iter().copied().filter(|m| drawable.contains(m)).collect() };
+        let mut usable: Vec<u64> = if modifiers.is_empty() { drawable } else { modifiers.iter().copied().filter(|m| drawable.contains(m)).collect() };
         // SAFETY of the block: GBM, EGL and GL calls on a live device and current context,
         // with results checked and everything made here freed on failure or in `drop_target`.
         unsafe {
-            let bo = if usable.is_empty() {
-                (self.gbm.bo_create)(self.device, width, height, FOURCC_XRGB8888, GBM_BO_USE_RENDERING)
-            } else {
-                (self.gbm.bo_create_with_modifiers2)(self.device, width, height, FOURCC_XRGB8888, usable.as_ptr(), usable.len() as u32, GBM_BO_USE_RENDERING)
+            // One plane only, for now: a layout with a second (a compression plane, as Intel's
+            // CCS layouts have) is left out and GBM asked again.
+            let bo = loop {
+                let bo = if usable.is_empty() {
+                    (self.gbm.bo_create)(self.device, width, height, FOURCC_XRGB8888, GBM_BO_USE_RENDERING)
+                } else {
+                    (self.gbm.bo_create_with_modifiers2)(self.device, width, height, FOURCC_XRGB8888, usable.as_ptr(), usable.len() as u32, GBM_BO_USE_RENDERING)
+                };
+                if bo.is_null() {
+                    return Err(format!("GBM won't make a {width}x{height} buffer"));
+                }
+                if (self.gbm.bo_get_plane_count)(bo) <= 1 || usable.is_empty() {
+                    break bo;
+                }
+                let taken = (self.gbm.bo_get_modifier)(bo);
+                (self.gbm.bo_destroy)(bo);
+                usable.retain(|m| *m != taken);
             };
-            if bo.is_null() {
-                return Err(format!("GBM won't make a {width}x{height} buffer"));
-            }
             let modifier = (self.gbm.bo_get_modifier)(bo);
             let mut planes = Vec::new();
             for plane in 0..(self.gbm.bo_get_plane_count)(bo).max(1) {
