@@ -97,6 +97,10 @@ const BASE: &[(&str, &str)] = &[
     ("sid", "no"),
     ("audio-file-auto", "no"),
     ("cover-art-auto", "no"),
+    // A Matroska file can name other files to play its chapters from, and a playlist or EDL
+    // file can name anything. Neither is followed.
+    ("ordered-chapters", "no"),
+    ("access-references", "no"),
     ("ytdl", "no"),
     // The app has the controls, so no terminal, key bindings or on-screen display.
     ("terminal", "no"),
@@ -126,9 +130,10 @@ pub const BUILT_IN_SCRIPTS: &[&str] = &["load-stats-overlay", "load-console", "l
 pub fn colour(render: RenderPath) -> &'static [(&'static str, &'static str)] {
     match render {
         // The software renderer's converter, zimg, lifts the darks of a video tagged with the
-        // sRGB transfer (ALI-2418: Tarnished's #121C24 drew as #1D282F). Labelling every
-        // picture BT.1886 before it's converted fixes that, and the other SDR tags come out
-        // the same either way, which the colour tests check. Turning zimg off would fix it
+        // sRGB transfer (ALI-2418: Tarnished's #121C24 drew as #1D282F), and of full-range
+        // video with no transfer tag, which it takes for sRGB. Labelling every picture BT.1886
+        // before it's converted fixes both, and the other SDR tags come out the same either
+        // way, which the colour tests check. Turning zimg off would fix it
         // too, but swscale works on one thread: about ten times as long a frame on x86_64
         // and two to three times on an M1, too slow for 4K.
         RenderPath::Cpu => &[("vf", "format=gamma=bt.1886")],
@@ -158,7 +163,9 @@ mod tests {
     #[test]
     fn nothing_of_the_users_mpv_is_read() {
         let options = Options::cpu();
-        for (name, expected) in [("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("sub-auto", "no"), ("cover-art-auto", "no"), ("audio-file-auto", "no")] {
+        for (name, expected) in
+            [("config", "no"), ("load-scripts", "no"), ("ytdl", "no"), ("sub-auto", "no"), ("cover-art-auto", "no"), ("audio-file-auto", "no"), ("ordered-chapters", "no"), ("access-references", "no")]
+        {
             assert_eq!(value(&options, name), Some(expected), "{name}");
         }
     }

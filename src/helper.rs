@@ -241,6 +241,10 @@ pub struct Started {
 /// goes to the player as descriptor 3 and the frame memory as 4, and nothing else this
 /// process has open goes with them. With `sound`, a file with no picture plays, rather than
 /// stopping at `Said::NoVideo`.
+///
+/// The player is killed when the thread that calls this ends, not just the process: that's
+/// how `PR_SET_PDEATHSIG` and bubblewrap's `--die-with-parent` work. Call it from a thread
+/// that lives as long as the player should, such as the one that runs `watch`.
 pub fn start(mut command: Command, file: File, size: (u32, u32), sound: bool) -> Result<Started, StartError> {
     let shared = memfd_create("alias-playback-frames", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
     rustix::fs::ftruncate(&shared, SHARED_BYTES as u64)?;
@@ -406,7 +410,10 @@ pub fn watch(mut child: Child, said: File, cancel: &OwnedFd, mut on_said: impl F
                 // A player with no way to report anything has nothing left to do.
                 Ok(None) if ended.elapsed() >= EXIT_GRACE => stop(&mut child),
                 Ok(None) => {}
-                Err(_) => return None,
+                Err(_) => {
+                    stop(&mut child);
+                    return None;
+                }
             }
         } else if any {
             // However fast the player talks, the app hears about it at this rate at most.

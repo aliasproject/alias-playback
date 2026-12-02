@@ -74,16 +74,18 @@ pub fn sound_socket() -> Option<PathBuf> {
     Some(runtime_dir.join("pulse/native")).filter(|path| path.exists())
 }
 
-/// This program, to start again as a helper. After a package upgrade replaces the running
-/// file, `current_exe` names ".../app (deleted)", which can't be started: the new file at the
-/// same path is used then. Without one, `/proc/self/exe` still reaches the running file.
+/// This program's file, to bind into the jail and start again as a helper. After a package
+/// upgrade replaces the running file, `current_exe` names ".../app (deleted)": the new file
+/// at the same path is used then. With no file there (the app was removed while running),
+/// this fails. `/proc/self/exe` can't stand in: bubblewrap would resolve it in its own
+/// process, and bind itself.
 pub fn own_exe() -> std::io::Result<PathBuf> {
-    Ok(undeleted(std::env::current_exe()?, Path::new("/proc/self/exe")))
+    undeleted(std::env::current_exe()?).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "this program's file was removed while it ran"))
 }
 
-fn undeleted(exe: PathBuf, running: &Path) -> PathBuf {
-    let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|b| Path::new(OsStr::from_bytes(b))) else { return exe };
-    if path.is_file() { path.to_path_buf() } else { running.to_path_buf() }
+fn undeleted(exe: PathBuf) -> Option<PathBuf> {
+    let Some(path) = exe.as_os_str().as_bytes().strip_suffix(b" (deleted)").map(|b| Path::new(OsStr::from_bytes(b))) else { return Some(exe) };
+    path.is_file().then(|| path.to_path_buf())
 }
 
 #[cfg(test)]
@@ -107,15 +109,14 @@ mod tests {
     }
 
     #[test]
-    fn an_upgraded_program_is_started_from_its_new_file() {
+    fn an_upgraded_program_is_started_from_its_new_file_and_a_removed_one_not_at_all() {
         let dir = std::env::temp_dir().join(format!("alias-playback-exe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let new = dir.join("app");
         std::fs::write(&new, b"").unwrap();
-        let running = Path::new("/proc/self/exe");
-        assert_eq!(undeleted(dir.join("app (deleted)"), running), new);
-        assert_eq!(undeleted(dir.join("gone (deleted)"), running), running, "no new file: the running one");
-        assert_eq!(undeleted(new.clone(), running), new);
+        assert_eq!(undeleted(dir.join("app (deleted)")), Some(new.clone()));
+        assert_eq!(undeleted(dir.join("gone (deleted)")), None, "no new file: nothing bubblewrap can bind");
+        assert_eq!(undeleted(new.clone()), Some(new));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

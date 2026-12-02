@@ -26,12 +26,13 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_ARG) {
         helper::run(&args[1..], &Options::cpu(), SANDBOX_CODE, || true);
     }
-    let tests: [Test; 5] = [
+    let tests: [Test; 6] = [
         ("a_video_draws_its_frames_and_stops_on_the_last", a_video_draws_its_frames_and_stops_on_the_last),
         ("play_after_the_end_starts_again", play_after_the_end_starts_again),
         ("a_new_size_redraws_the_frame_even_when_stopped", a_new_size_redraws_the_frame_even_when_stopped),
         ("sound_only_files_say_so_or_play_when_allowed", sound_only_files_say_so_or_play_when_allowed),
         ("a_file_that_isnt_media_cant_play", a_file_that_isnt_media_cant_play),
+        ("the_last_files_position_and_duration_dont_linger", the_last_files_position_and_duration_dont_linger),
     ];
     if args.iter().any(|a| a == "--list") {
         for (name, _) in tests {
@@ -211,4 +212,32 @@ fn a_file_that_isnt_media_cant_play(dir: &Path) {
     std::fs::write(&junk, b"\0\0\0\x20ftypisom but nothing after it").expect("write");
     let player = Running::start(&junk, (64, 36), false);
     player.wait_for("can't play", |s| (s == Said::CantPlay).then_some(()));
+}
+
+/// After a file is closed there's no position or duration, and the app hears they're back to
+/// 0 rather than keeping the last file's.
+fn the_last_files_position_and_duration_dont_linger(dir: &Path) {
+    use alias_playback::{Event, Player, SwRender};
+    let player = Player::new(&Options::cpu()).expect("libmpv");
+    // libmpv's video output waits for a renderer before it opens a file with a picture.
+    let _render = SwRender::new(&player).expect("a renderer");
+    let mut duration = 0.0;
+    player.load(&video(dir)).expect("load");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while duration == 0.0 && Instant::now() < deadline {
+        if let Some(Event::Duration(d)) = player.wait_event(Duration::from_millis(50)) {
+            duration = d;
+        }
+    }
+    assert!(duration > 0.4, "the clip's duration arrived: {duration}");
+    player.command(&[b"stop"]).expect("stop");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "never heard the duration go back to 0");
+        if let Some(Event::Duration(d)) = player.wait_event(Duration::from_millis(50))
+            && d == 0.0
+        {
+            break;
+        }
+    }
 }

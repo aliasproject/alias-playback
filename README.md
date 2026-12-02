@@ -22,7 +22,8 @@ itself.
 - A video stops on its last frame, paused, instead of closing (`keep-open`). Play after the
   end starts again from the beginning.
 - Nothing of the user's own mpv setup is read: no `mpv.conf`, scripts, profiles or saved
-  positions. Nothing beside the file is looked for (subtitles, sound, cover art), and nothing
+  positions. Nothing beside the file is looked for (subtitles, sound, cover art, the chapters a Matroska
+  file can borrow from others, the files a playlist names), and nothing
   is fetched online.
 - No on-screen display or key bindings: the app draws the controls.
 - Hardware decoding, when on, tries NVDEC, VA-API, then V4L2, and falls back to the CPU.

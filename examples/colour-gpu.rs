@@ -229,11 +229,18 @@ fn main() -> ExitCode {
         let name = case.name();
         let clip = match make_clip(case, &dir) {
             Ok(clip) => clip,
-            // This machine's FFmpeg couldn't make it (the M1's libx265 is 8-bit only, for
-            // one): the player wasn't tried, so it hasn't failed, but it isn't a pass either.
-            Err(e) => {
+            // This machine's encoder can't make that format (the M1's libx265 is 8-bit only,
+            // and FFmpeg quietly makes an 8-bit clip instead): the player wasn't tried, so it
+            // hasn't failed, but it isn't a pass either. Anything else, such as no FFmpeg or a
+            // clip that doesn't hold what it was made from, is a failure.
+            Err(e) if e.starts_with("the clip decodes as") => {
                 skipped += 1;
-                println!("SKIP  {name}: no clip: {e}");
+                println!("SKIP  {name}: this machine can't make it: {e}");
+                continue;
+            }
+            Err(e) => {
+                failed += 1;
+                println!("FAIL  {name}: {e}");
                 continue;
             }
         };

@@ -156,9 +156,12 @@ fn fits(width: u32, height: u32, stride: usize, pixels: &[u8]) -> bool {
 }
 
 /// libmpv's OpenGL renderer. The app owns the GL context, and makes it current on the
-/// thread that creates and uses this.
+/// thread that creates, uses and drops this, which is why it can't move to another thread.
 pub struct GlRender {
     context: Context,
+    /// Not `Send`: freeing it needs its OpenGL context current, which is only known on the
+    /// thread that made it.
+    _same_thread: std::marker::PhantomData<*const ()>,
 }
 
 impl GlRender {
@@ -177,7 +180,7 @@ impl GlRender {
             params.push(ffi::RenderParam { kind: ffi::RENDER_WL_DISPLAY, data: display });
         }
         params.push(ffi::RenderParam { kind: ffi::RENDER_INVALID, data: std::ptr::null_mut() });
-        Ok(Self { context: Context::create(player, &mut params)? })
+        Ok(Self { context: Context::create(player, &mut params)?, _same_thread: std::marker::PhantomData })
     }
 
     /// As for `SwRender::on_update`.

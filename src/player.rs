@@ -57,7 +57,7 @@ pub enum Event {
     Failed,
     /// Seconds from the start.
     Position(f64),
-    /// Seconds, once it's known.
+    /// Seconds, or 0 while it isn't known.
     Duration(f64),
     Paused(bool),
     /// 0 to 100.
@@ -317,12 +317,17 @@ impl Player {
             ffi::EVENT_PROPERTY_CHANGE => {
                 // SAFETY: a property event's data is a property struct, as the caller says.
                 let property = unsafe { &*(event.data as *const ffi::EventProperty) };
-                // `None` while a property isn't available, such as the duration before a file
-                // is open. That's left as it was.
-                if property.data.is_null() || property.format == ffi::FORMAT_NONE {
-                    return None;
-                }
                 let index = usize::try_from(event.userdata).ok()?.checked_sub(1)?;
+                // No data while a property isn't available: no file open, or a file whose
+                // length isn't known. The position and duration go back to 0 then, so the last
+                // file's don't linger; the rest keep their values, which libmpv still has.
+                if property.data.is_null() || property.format == ffi::FORMAT_NONE {
+                    return match index {
+                        0 => Some(Event::Position(0.0)),
+                        1 => Some(Event::Duration(0.0)),
+                        _ => None,
+                    };
+                }
                 let (_, format) = WATCHED.get(index)?;
                 if property.format != *format {
                     return None;
