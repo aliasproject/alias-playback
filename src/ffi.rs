@@ -54,6 +54,17 @@ pub struct OpenGlFbo {
     pub internal_format: c_int,
 }
 
+/// `mpv_opengl_drm_params_v2`. Only `render_fd` is used here: it lets libmpv's VA-API
+/// decoding share frames with OpenGL with no display connection at all.
+#[repr(C)]
+pub struct OpenGlDrmParamsV2 {
+    pub fd: c_int,
+    pub crtc_id: c_int,
+    pub connector_id: c_int,
+    pub atomic_request_ptr: *mut c_void,
+    pub render_fd: c_int,
+}
+
 pub const FORMAT_NONE: c_int = 0;
 pub const FORMAT_FLAG: c_int = 3;
 pub const FORMAT_DOUBLE: c_int = 5;
@@ -74,6 +85,7 @@ pub const RENDER_OPENGL_INIT_PARAMS: c_int = 2;
 pub const RENDER_OPENGL_FBO: c_int = 3;
 pub const RENDER_FLIP_Y: c_int = 4;
 pub const RENDER_WL_DISPLAY: c_int = 9;
+pub const RENDER_DRM_DISPLAY_V2: c_int = 16;
 pub const RENDER_SW_SIZE: c_int = 17;
 pub const RENDER_SW_FORMAT: c_int = 18;
 pub const RENDER_SW_STRIDE: c_int = 19;

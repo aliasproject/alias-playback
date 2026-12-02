@@ -84,7 +84,7 @@ pub struct PlayState {
 }
 
 impl PlayState {
-    fn line(&self) -> String {
+    pub(crate) fn line(&self) -> String {
         format!("state {:.3} {:.3} {} {:.0} {} {}", self.position, self.duration, u8::from(self.paused), self.volume, u8::from(self.muted), u8::from(self.ended))
     }
 }

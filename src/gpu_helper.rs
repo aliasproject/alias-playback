@@ -1,0 +1,486 @@
+//! A player in another process that draws on the graphics card and hands its frames over as
+//! dmabufs: the GPU counterpart of `helper`, for an app that shows video with `linux-dmabuf`.
+//!
+//! The app gives the player the file (descriptor 3), one end of a `SOCK_SEQPACKET` socket
+//! (4) and the render node of the card its compositor uses (5). The player decodes, on the
+//! card where it can, draws each frame with libmpv's OpenGL renderer into one of a few GBM
+//! buffers, and says which buffer holds the new frame. A buffer's dmabuf goes to the app once,
+//! with the message that first describes it; after that only its number does. The app
+//! attaches the buffers to a surface and says when the compositor has let one go. Frames never
+//! leave the card, and the player never sees the app's Wayland connection.
+//!
+//! Every message is one packet of text, so none can be split or run together. Descriptors
+//! ride on the `buffer` message only, and the app checks each message before believing it.
+
+use std::ffi::c_int;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::gpu::{GL_RGBA8, Gpu, Target};
+use crate::helper::{EXIT_BAD_START, EXIT_CANT_PLAY, EXIT_NO_MPV, PlayState};
+use crate::options::{Options, RenderPath};
+use crate::player::{Event, Player};
+use crate::render::{GlRender, Native};
+
+pub const FD_FILE: c_int = 3;
+pub const FD_SOCKET: c_int = 4;
+pub const FD_NODE: c_int = 5;
+/// Buffers in turn: one on screen, one waiting for the compositor, one being drawn.
+pub const SLOTS: usize = 3;
+/// The largest frame drawn. A bigger window scales it up.
+pub const MAX_W: u32 = 7680;
+pub const MAX_H: u32 = 4320;
+const MAX_MESSAGE: usize = 256;
+const REPORT_EVERY: Duration = Duration::from_millis(100);
+
+/// What the player says.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Said {
+    Hello,
+    /// A buffer's layout. Its dmabuf came with this message.
+    Buffer {
+        slot: usize,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        stride: u32,
+        offset: u32,
+    },
+    /// The newest frame is in this buffer, finished drawing.
+    Frame {
+        slot: usize,
+    },
+    State(PlayState),
+    /// Frames libmpv dropped or showed late, so far.
+    Dropped {
+        decoder: u64,
+        late: u64,
+    },
+    /// How it's decoding, once the first frame is drawn: a libmpv hardware decoder's name,
+    /// such as `nvdec` or `vaapi`, or `software`.
+    Decoder(String),
+    NoVideo,
+    CantPlay,
+}
+
+/// A message from the player, or `None` if it isn't a sensible one.
+pub fn parse_said(line: &str) -> Option<Said> {
+    let words: Vec<&str> = line.split_ascii_whitespace().collect();
+    let n = |i: usize| words.get(i)?.parse::<u64>().ok();
+    let small = |i: usize| u32::try_from(n(i)?).ok();
+    let slot = |i: usize| n(i).map(|s| s as usize).filter(|s| *s < SLOTS);
+    match (words.first().copied()?, words.len()) {
+        ("hello", 1) => Some(Said::Hello),
+        ("novideo", 1) => Some(Said::NoVideo),
+        ("cantplay", 1) => Some(Said::CantPlay),
+        ("frame", 2) => Some(Said::Frame { slot: slot(1)? }),
+        ("decoder", 2) => {
+            let name = words[1];
+            (name.len() <= 32 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')).then(|| Said::Decoder(name.to_owned()))
+        }
+        ("dropped", 3) => Some(Said::Dropped { decoder: n(1)?, late: n(2)? }),
+        ("buffer", 8) => {
+            let (width, height, stride) = (small(2)?, small(3)?, small(6)?);
+            if width == 0 || height == 0 || width > MAX_W || height > MAX_H || u64::from(stride) < u64::from(width) * 4 {
+                return None;
+            }
+            Some(Said::Buffer { slot: slot(1)?, width, height, fourcc: small(4)?, modifier: n(5)?, stride, offset: small(7)? })
+        }
+        ("state", 7) => match crate::helper::parse_said(line)? {
+            crate::helper::Said::State(state) => Some(Said::State(state)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---- Packets with descriptors ----
+
+/// Sends one packet, with `fds` attached if there are any.
+pub fn send(socket: &OwnedFd, text: &str, fds: &[RawFd]) -> std::io::Result<()> {
+    let mut iov = libc::iovec { iov_base: text.as_ptr() as *mut _, iov_len: text.len() };
+    // SAFETY: a zeroed msghdr is valid; the buffers below outlive the call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    // SAFETY: arithmetic on a length.
+    let space = unsafe { libc::CMSG_SPACE(std::mem::size_of_val(fds) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    if !fds.is_empty() {
+        msg.msg_control = control.as_mut_ptr() as *mut _;
+        msg.msg_controllen = space;
+        // SAFETY: the control buffer is sized for one header with these descriptors.
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&msg);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as usize;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(header) as *mut RawFd, fds.len());
+        }
+    }
+    // SAFETY: a valid socket and message.
+    let sent = unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL) };
+    if sent < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// Receives one packet and any descriptors with it. `None` at the end. A packet too long,
+/// or with more descriptors than one, is cut short and marked so the caller drops it.
+pub fn receive(socket: &OwnedFd) -> std::io::Result<Option<(String, Vec<OwnedFd>)>> {
+    let mut buf = [0u8; MAX_MESSAGE];
+    let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() };
+    let space = unsafe { libc::CMSG_SPACE((4 * size_of::<RawFd>()) as u32) } as usize;
+    let mut control = vec![0u8; space];
+    // SAFETY: a zeroed msghdr is valid; the buffers outlive the call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr() as *mut _;
+    msg.msg_controllen = space;
+    // SAFETY: a valid socket and message. Received descriptors are close-on-exec.
+    let got = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if got < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if got == 0 {
+        return Ok(None);
+    }
+    let mut fds = Vec::new();
+    // SAFETY: walking the control messages the kernel just wrote, taking ownership of each
+    // descriptor it passed, so none leak even if the message is then refused.
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*header).cmsg_len - libc::CMSG_LEN(0) as usize) / size_of::<RawFd>();
+                let data = libc::CMSG_DATA(header) as *const RawFd;
+                for i in 0..count {
+                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                }
+            }
+            header = libc::CMSG_NXTHDR(&msg, header);
+        }
+    }
+    let cut = msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+    let text = if cut { String::new() } else { String::from_utf8_lossy(&buf[..got as usize]).into_owned() };
+    Ok(Some((text, fds)))
+}
+
+// ---- The app's side ----
+
+pub struct Started {
+    pub child: Child,
+    pub socket: OwnedFd,
+}
+
+/// Starts a player, as `helper::start` does, with `node` the render node of the compositor's
+/// card. `command` is the app's helper command, jailed or not, with its helper argument.
+pub fn start(mut command: Command, file: File, node: OwnedFd, size: (u32, u32)) -> std::io::Result<Started> {
+    let (ours, theirs) = socketpair()?;
+    let high = |fd: RawFd| -> std::io::Result<OwnedFd> {
+        // SAFETY: duplicating a descriptor we hold, taking ownership of a good result.
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 64) };
+        if copy < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { OwnedFd::from_raw_fd(copy) }) }
+    };
+    let (file, theirs, node) = (high(file.as_raw_fd())?, high(theirs.as_raw_fd())?, high(node.as_raw_fd())?);
+    let fds = [file.as_raw_fd(), theirs.as_raw_fd(), node.as_raw_fd()];
+    command.arg(size.0.clamp(1, MAX_W).to_string()).arg(size.1.clamp(1, MAX_H).to_string());
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: only async-signal-safe calls.
+    unsafe {
+        command.pre_exec(move || {
+            for (from, to) in fds.iter().zip([FD_FILE, FD_SOCKET, FD_NODE]) {
+                if libc::dup2(*from, to) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if libc::close_range((FD_NODE + 1) as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    drop(command);
+    Ok(Started { child, socket: ours })
+}
+
+fn socketpair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut pair = [0; 2];
+    // SAFETY: a valid array for the two descriptors.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, pair.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: two new descriptors, owned by nothing else.
+    Ok(unsafe { (OwnedFd::from_raw_fd(pair[0]), OwnedFd::from_raw_fd(pair[1])) })
+}
+
+// ---- The player's side ----
+
+#[derive(Default)]
+struct Shared {
+    /// Woken for libmpv's events and frames, and for the app's messages.
+    pending: bool,
+    /// Buffers the app has, and hasn't given back.
+    held: [bool; SLOTS],
+    size: (u32, u32),
+    commands: Vec<String>,
+    gone: bool,
+}
+
+struct Wake {
+    shared: Mutex<Shared>,
+    ready: Condvar,
+}
+
+impl Wake {
+    fn with<T>(&self, f: impl FnOnce(&mut Shared) -> T) -> T {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let result = f(&mut shared);
+        shared.pending = true;
+        self.ready.notify_one();
+        result
+    }
+
+    fn wait(&self, deadline: Option<Instant>) -> Shared {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = match deadline {
+            Some(at) => self.ready.wait_timeout_while(shared, at.saturating_duration_since(Instant::now()), |s| !s.pending).unwrap_or_else(|e| e.into_inner()).0,
+            None => self.ready.wait_while(shared, |s| !s.pending).unwrap_or_else(|e| e.into_inner()),
+        };
+        shared.pending = false;
+        Shared { pending: false, held: shared.held, size: shared.size, commands: std::mem::take(&mut shared.commands), gone: shared.gone }
+    }
+}
+
+/// Runs a GPU player, and never returns. As `helper::run`, with `options` on the GPU path.
+pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: impl FnOnce() -> bool) -> ! {
+    let parse = |i: usize| args.get(i).and_then(|a| a.parse::<u32>().ok());
+    let (Some(w), Some(h)) = (parse(0), parse(1)) else { std::process::exit(EXIT_BAD_START) };
+    if options.render != RenderPath::Gpu {
+        std::process::exit(EXIT_BAD_START);
+    }
+    // SAFETY: plain integers.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) };
+    // SAFETY: descriptors `start` put there, owned by nothing else in this process.
+    let (socket, node) = unsafe { (OwnedFd::from_raw_fd(FD_SOCKET), OwnedFd::from_raw_fd(FD_NODE)) };
+    let node_fd = node.as_raw_fd();
+    let Ok(gpu) = Gpu::new(node) else { std::process::exit(EXIT_CANT_PLAY) };
+    let player = match Player::new(&Options { start_paused: true, ..*options }) {
+        Ok(player) => player,
+        Err(crate::player::Error::Load(_)) => std::process::exit(EXIT_NO_MPV),
+        Err(_) => std::process::exit(EXIT_CANT_PLAY),
+    };
+    let (find, context) = gpu.proc_address();
+    // SAFETY: the context is current on this thread for the life of the process, and the
+    // render node stays open inside `gpu`.
+    let Ok(mut render) = (unsafe { GlRender::new(&player, find, context, Native::RenderNode(node_fd)) }) else { std::process::exit(EXIT_CANT_PLAY) };
+    if !lock_down() {
+        std::process::exit(sandbox_code);
+    }
+    let wake = Arc::new(Wake { shared: Mutex::new(Shared { size: (w.clamp(1, MAX_W), h.clamp(1, MAX_H)), ..Shared::default() }), ready: Condvar::new() });
+    let (for_events, for_frames) = (wake.clone(), wake.clone());
+    player.on_wakeup(move || for_events.with(|_| ()));
+    render.on_update(move || for_frames.with(|_| ()));
+    let say = |text: &str| {
+        if send(&socket, text, &[]).is_err() {
+            std::process::exit(0);
+        }
+    };
+    say("hello");
+    let reading = socket.try_clone().unwrap_or_else(|_| std::process::exit(EXIT_CANT_PLAY));
+    let for_reader = wake.clone();
+    let spawned = std::thread::Builder::new().name("app".into()).spawn(move || {
+        while let Ok(Some((text, _))) = receive(&reading) {
+            for_reader.with(|shared| {
+                let mut words = text.split_ascii_whitespace();
+                match words.next() {
+                    Some("release") => {
+                        if let Some(slot) = words.next().and_then(|s| s.parse::<usize>().ok()).filter(|s| *s < SLOTS) {
+                            shared.held[slot] = false;
+                        }
+                    }
+                    Some("size") => {
+                        let mut n = || words.next().and_then(|s| s.parse::<u32>().ok());
+                        if let (Some(w), Some(h)) = (n(), n()) {
+                            shared.size = (w.clamp(1, MAX_W), h.clamp(1, MAX_H));
+                        }
+                    }
+                    _ => shared.commands.push(text.clone()),
+                }
+            });
+        }
+        for_reader.with(|shared| shared.gone = true);
+    });
+    if spawned.is_err() {
+        std::process::exit(EXIT_CANT_PLAY);
+    }
+    if player.load_fd(FD_FILE).is_err() {
+        std::process::exit(EXIT_CANT_PLAY);
+    }
+
+    let mut targets: [Option<Target>; SLOTS] = [None, None, None];
+    let mut next = 0usize;
+    let mut state = PlayState { volume: 100.0, paused: true, ..PlayState::default() };
+    let (mut reported, mut last_report) = (String::new(), Instant::now() - REPORT_EVERY);
+    let mut dropped_reported = String::new();
+    let mut natural: Option<(f64, f64)> = None;
+    let mut loaded = false;
+    let mut wanted_paused = true;
+    let mut told_decoder = false;
+    loop {
+        let deadline = (state.line() != reported).then_some(last_report + REPORT_EVERY);
+        let woken = wake.wait(deadline);
+        if woken.gone {
+            std::process::exit(0);
+        }
+        for command in &woken.commands {
+            let mut words = command.split_ascii_whitespace();
+            let number = |w: Option<&str>| w.and_then(|w| w.parse::<f64>().ok()).filter(|n| n.is_finite());
+            let _ = match words.next() {
+                Some("pause") => {
+                    wanted_paused = true;
+                    player.set_paused(true)
+                }
+                Some("play") => {
+                    wanted_paused = false;
+                    if loaded { player.play() } else { Ok(()) }
+                }
+                Some("seek") => number(words.next()).map_or(Ok(()), |by| player.seek_by(by)),
+                Some("seekat") => number(words.next()).map_or(Ok(()), |at| player.seek_to(at)),
+                Some("volume") => number(words.next()).map_or(Ok(()), |v| player.set_volume(v)),
+                Some("mute") => player.set_muted(true),
+                Some("unmute") => player.set_muted(false),
+                _ => Ok(()),
+            };
+        }
+        let mut urgent = false;
+        while let Some(event) = player.next_event() {
+            match event {
+                Event::Shutdown => std::process::exit(0),
+                Event::Loaded { video } => {
+                    loaded = true;
+                    if !video {
+                        say("novideo");
+                    }
+                    if !wanted_paused {
+                        let _ = player.set_paused(false);
+                    }
+                }
+                Event::Failed => say("cantplay"),
+                Event::VideoChanged => natural = player.double(c"dwidth").zip(player.double(c"dheight")).filter(|n| n.0 > 0.0 && n.1 > 0.0),
+                Event::Position(at) => state.position = at,
+                Event::Duration(d) => (state.duration, urgent) = (d, true),
+                Event::Paused(p) => (state.paused, urgent) = (p, true),
+                Event::Volume(v) => (state.volume, urgent) = (v, true),
+                Event::Muted(m) => (state.muted, urgent) = (m, true),
+                Event::Ended(e) => (state.ended, urgent) = (e, true),
+                Event::Restarted => urgent = true,
+            }
+        }
+        let line = state.line();
+        if line != reported && (urgent || last_report.elapsed() >= REPORT_EVERY) {
+            say(&line);
+            let dropped = format!("dropped {} {}", player.get(c"frame-drop-count").unwrap_or_default(), player.get(c"vo-delayed-frame-count").unwrap_or_default());
+            if dropped != dropped_reported && parse_said(&dropped).is_some() {
+                say(&dropped);
+                dropped_reported = dropped;
+            }
+            reported = line;
+            last_report = Instant::now();
+        }
+        if !render.new_frame() {
+            continue;
+        }
+        let Some(natural) = natural else { continue };
+        let (fw, fh) = fit(natural, woken.size);
+        // The next buffer the app isn't holding. With none free, this frame is skipped and
+        // libmpv counts it as late.
+        let Some(slot) = (0..SLOTS).map(|i| (next + i) % SLOTS).find(|s| !woken.held[*s]) else { continue };
+        if targets[slot].as_ref().is_some_and(|t| (t.width, t.height) != (fw, fh)) {
+            gpu.drop_target(targets[slot].take().expect("checked"));
+        }
+        if targets[slot].is_none() {
+            let Ok(target) = gpu.target(fw, fh, &[]) else { std::process::exit(EXIT_CANT_PLAY) };
+            let plane = &target.planes[0];
+            let text = format!("buffer {slot} {fw} {fh} {} {} {} {}", target.fourcc, target.modifier, plane.stride, plane.offset);
+            if target.planes.len() != 1 || send(&socket, &text, &[plane.fd.as_raw_fd()]).is_err() {
+                std::process::exit(EXIT_CANT_PLAY);
+            }
+            targets[slot] = Some(target);
+        }
+        let target = targets[slot].as_ref().expect("made above");
+        // SAFETY: the context is current and the framebuffer is this size.
+        if unsafe { render.render(target.fbo as i32, fw as i32, fh as i32, GL_RGBA8, false) }.is_ok() {
+            // Whole before the app shows it. An explicit fence would let the card run ahead.
+            gpu.finish();
+            wake.with(|shared| shared.held[slot] = true);
+            say(&format!("frame {slot}"));
+            if !told_decoder {
+                told_decoder = true;
+                let decoder = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no").unwrap_or_else(|| "software".into());
+                say(&format!("decoder {decoder}"));
+            }
+            next = (slot + 1) % SLOTS;
+        }
+    }
+}
+
+/// The largest size with the picture's shape that fits in `wanted`, at least one pixel.
+fn fit(natural: (f64, f64), wanted: (u32, u32)) -> (u32, u32) {
+    let scale = (wanted.0 as f64 / natural.0).min(wanted.1 as f64 / natural.1);
+    (((natural.0 * scale).round() as u32).clamp(1, MAX_W), ((natural.1 * scale).round() as u32).clamp(1, MAX_H))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensible_messages_parse() {
+        assert_eq!(parse_said("hello"), Some(Said::Hello));
+        assert_eq!(parse_said("frame 2"), Some(Said::Frame { slot: 2 }));
+        assert_eq!(parse_said("dropped 3 4"), Some(Said::Dropped { decoder: 3, late: 4 }));
+        assert_eq!(parse_said("decoder nvdec"), Some(Said::Decoder("nvdec".into())));
+        assert_eq!(parse_said("decoder ../../x"), None);
+        let buffer = Said::Buffer { slot: 1, width: 1920, height: 1080, fourcc: crate::gpu::FOURCC_XRGB8888, modifier: 0, stride: 7680, offset: 0 };
+        assert_eq!(parse_said(&format!("buffer 1 1920 1080 {} 0 7680 0", crate::gpu::FOURCC_XRGB8888)), Some(buffer));
+        assert!(matches!(parse_said("state 1 2 0 100 0 0"), Some(Said::State(_))));
+    }
+
+    #[test]
+    fn nonsense_is_refused() {
+        for line in [
+            "",
+            "frame 3",
+            "frame",
+            "frame 1 2",
+            "buffer 3 10 10 1 0 40 0",
+            "buffer 0 10 10 1 0 39 0",
+            "buffer 0 0 10 1 0 40 0",
+            "buffer 0 7681 10 1 0 30724 0",
+            "buffer 0 10 10 1 0 40",
+            "dropped 1",
+            "hello again",
+            "exec sh",
+        ] {
+            assert_eq!(parse_said(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn descriptors_cross_the_socket() {
+        let (a, b) = socketpair().unwrap();
+        let file = File::open("/dev/null").unwrap();
+        send(&a, "buffer 0 1 1 1 0 4 0", &[file.as_raw_fd()]).unwrap();
+        let (text, fds) = receive(&b).unwrap().unwrap();
+        assert_eq!(text, "buffer 0 1 1 1 0 4 0");
+        assert_eq!(fds.len(), 1);
+        drop(a);
+        assert!(receive(&b).unwrap().is_none(), "the end of the other side");
+    }
+}

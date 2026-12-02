@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use alias_playback::{Event, GlRender, Hwdec, Options, Player, RenderPath};
+use alias_playback::{Event, GlRender, Hwdec, Native, Options, Player, RenderPath};
 use clips::{HEIGHT, TOLERANCE, WIDTH, cases, check_the_maths, decoder, make_clip, misses, play_cpu};
 
 type EglDisplay = *mut c_void;
@@ -181,7 +181,7 @@ fn play(gl: &Gl, clip: &Path, hwdec: Hwdec) -> Result<(Vec<u32>, String), String
     let player = Player::new(&options).map_err(|e| e.to_string())?;
     // SAFETY: the context is current on this thread for as long as the renderer lives, and the
     // lookup finds its functions.
-    let mut render = unsafe { GlRender::new(&player, get_proc_address, std::ptr::null_mut(), None) }.map_err(|e| e.to_string())?;
+    let mut render = unsafe { GlRender::new(&player, get_proc_address, std::ptr::null_mut(), Native::None) }.map_err(|e| e.to_string())?;
     // `COLOUR_GPU_LOG=FILE` keeps libmpv's log of the last case run, for a case that fails.
     if let Some(log) = std::env::var_os("COLOUR_GPU_LOG") {
         use std::os::unix::ffi::OsStrExt;
