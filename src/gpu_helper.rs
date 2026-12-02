@@ -122,6 +122,10 @@ impl MetaField {
     }
 }
 
+/// The `Player::ask` id for the video track, which confirms a file has no picture. Apart
+/// from the tags' ids (1 to 3).
+const VID_ASK: u32 = 4;
+
 /// The most of a tag that's kept, in bytes (cut at a character's edge). With `meta album `
 /// before it, a message stays well inside a packet.
 pub const META_MAX: usize = 160;
@@ -562,7 +566,17 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                     for field in MetaField::ALL {
                         let _ = player.ask(field.property(), field.ask_id());
                     }
+                    // No picture: confirmed by asking the file now loading, as a late Loaded
+                    // about the previous file can still arrive (its answer would be this
+                    // file's). Only that answer starts sound alone.
                     if !video {
+                        let _ = player.ask(c"vid", VID_ASK);
+                    }
+                }
+                Event::Failed | Event::Refused(Request::Load) => say("cantplay"),
+                Event::Answered(VID_ASK) => {
+                    let none = player.answer(VID_ASK).is_some_and(|v| v == "no");
+                    if none && !first_drawn {
                         say("novideo");
                         // Sound alone has no first frame to wait for: it starts now, if asked to.
                         first_drawn = true;
@@ -571,7 +585,6 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                         }
                     }
                 }
-                Event::Failed | Event::Refused(Request::Load) => say("cantplay"),
                 Event::Answered(id) => {
                     if let Some(field) = MetaField::from_ask_id(id) {
                         let text = player.answer(id).map(|t| clean_meta(&t)).unwrap_or_default();
@@ -767,6 +780,7 @@ mod tests {
     fn each_tag_has_its_own_ask_id() {
         for f in MetaField::ALL {
             assert_eq!(MetaField::from_ask_id(f.ask_id()), Some(f));
+            assert_ne!(f.ask_id(), VID_ASK);
         }
         assert_eq!(MetaField::from_ask_id(0), None);
     }
