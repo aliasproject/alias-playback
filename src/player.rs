@@ -5,7 +5,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -106,12 +106,18 @@ impl Request {
     const ALL: [Request; 6] = [Request::Command, Request::Load, Request::Pause, Request::Seek, Request::Volume, Request::Mute];
 }
 
-/// The number libmpv hands back with a reply: the watched properties use 1 and up; a request
-/// is `REQUEST` plus its kind, and an `ask` is `ASK` plus its id.
-const REQUEST: u64 = 1 << 32;
-const ASK: u64 = 2 << 32;
+/// The number libmpv hands back with a reply. The watched properties use 1 and up. Replies
+/// carry a kind in the top 4 bits: a request's has its `Request` below; an `ask`'s has the
+/// file's generation (bits 32 to 59) and the caller's id (the low 32).
+const TAG_SHIFT: u32 = 60;
+const REQUEST: u64 = 1 << TAG_SHIFT;
+const ASK: u64 = 2 << TAG_SHIFT;
 /// The internal ask for `vid`, which says whether a loaded file has a picture.
-const ASK_VIDEO: u64 = 3 << 32;
+const ASK_VIDEO: u64 = 3 << TAG_SHIFT;
+const GENERATION_MASK: u64 = (1 << 28) - 1;
+/// The most answers kept untaken: beyond this, an answer is dropped and `answer` gives
+/// `None`.
+const MAX_ANSWERS: usize = 64;
 
 /// The properties every app watches, by the number libmpv hands back with each change.
 const WATCHED: &[(&CStr, c_int)] = &[
@@ -158,6 +164,8 @@ pub(crate) struct Core {
     log: Mutex<Option<LogSink>>,
     /// Answers to `ask`, until they're taken.
     answers: Mutex<HashMap<u32, Option<String>>>,
+    /// Counts loads, so an answer about the last file isn't taken for this one.
+    generation: AtomicU64,
     /// Whether the file has stopped on its last frame, as last watched, for `play`.
     ended: AtomicBool,
 }
@@ -193,7 +201,16 @@ impl Player {
         if handle.is_null() {
             return Err(Error::Mpv { doing: "starting libmpv".into(), reason: "out of memory".into() });
         }
-        let core = Core { lib, handle, events: Mutex::new(()), wakeups: Mutex::new(Vec::new()), log: Mutex::new(None), answers: Mutex::new(HashMap::new()), ended: AtomicBool::new(false) };
+        let core = Core {
+            lib,
+            handle,
+            events: Mutex::new(()),
+            wakeups: Mutex::new(Vec::new()),
+            log: Mutex::new(None),
+            answers: Mutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
+            ended: AtomicBool::new(false),
+        };
         for (name, value) in options.pairs() {
             core.set_option(name, value)?;
         }
@@ -230,6 +247,12 @@ impl Player {
     }
 
     fn request(&self, kind: Request, words: &[&[u8]]) -> Result<(), Error> {
+        // A new file: answers about the last one, taken or not, are gone, and late ones are
+        // turned away.
+        if kind == Request::Load {
+            self.core.generation.fetch_add(1, Ordering::Relaxed);
+            self.core.answers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         let owned = words.iter().map(|w| CString::new(*w).map_err(|_| Error::Nul)).collect::<Result<Vec<_>, _>>()?;
         let mut pointers: Vec<*const c_char> = owned.iter().map(|w| w.as_ptr()).chain([std::ptr::null()]).collect();
         // SAFETY: a live handle and a null-terminated list of strings that outlive the call;
@@ -247,7 +270,8 @@ impl Player {
     /// libmpv's core.
     pub fn ask(&self, name: &CStr, id: u32) -> Result<(), Error> {
         // SAFETY: a live handle and a terminated name; libmpv copies it.
-        let code = unsafe { (self.core.lib.get_property_async)(self.core.handle, ASK + u64::from(id), name.as_ptr(), ffi::FORMAT_STRING) };
+        let generation = self.core.generation.load(Ordering::Relaxed) & GENERATION_MASK;
+        let code = unsafe { (self.core.lib.get_property_async)(self.core.handle, ASK | generation << 32 | u64::from(id), name.as_ptr(), ffi::FORMAT_STRING) };
         self.check(code, name)
     }
 
@@ -405,12 +429,18 @@ impl Player {
                 if event.userdata == ASK_VIDEO {
                     return Some(Event::Loaded { video: text.is_some_and(|v| v != "no") });
                 }
-                let id = u32::try_from(event.userdata.checked_sub(ASK)?).ok()?;
-                self.core.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, text);
+                if event.userdata >> TAG_SHIFT != ASK >> TAG_SHIFT || (event.userdata >> 32) & GENERATION_MASK != self.core.generation.load(Ordering::Relaxed) & GENERATION_MASK {
+                    return None;
+                }
+                let id = event.userdata as u32;
+                let mut answers = self.core.answers.lock().unwrap_or_else(|e| e.into_inner());
+                if answers.len() < MAX_ANSWERS || answers.contains_key(&id) {
+                    answers.insert(id, text);
+                }
                 Some(Event::Answered(id))
             }
             ffi::EVENT_COMMAND_REPLY | ffi::EVENT_SET_PROPERTY_REPLY => {
-                let kind = event.userdata.checked_sub(REQUEST).and_then(|k| Request::ALL.get(usize::try_from(k).ok()?).copied())?;
+                let kind = (event.userdata >> TAG_SHIFT == REQUEST >> TAG_SHIFT).then(|| Request::ALL.get((event.userdata & 0xff) as usize).copied()).flatten()?;
                 (event.error < 0).then_some(Event::Refused(kind))
             }
             ffi::EVENT_END_FILE => {

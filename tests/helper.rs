@@ -26,13 +26,14 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(HELPER_ARG) {
         helper::run(&args[1..], &Options::cpu(), SANDBOX_CODE, || true);
     }
-    let tests: [Test; 6] = [
+    let tests: [Test; 7] = [
         ("a_video_draws_its_frames_and_stops_on_the_last", a_video_draws_its_frames_and_stops_on_the_last),
         ("play_after_the_end_starts_again", play_after_the_end_starts_again),
         ("a_new_size_redraws_the_frame_even_when_stopped", a_new_size_redraws_the_frame_even_when_stopped),
         ("sound_only_files_say_so_or_play_when_allowed", sound_only_files_say_so_or_play_when_allowed),
         ("a_file_that_isnt_media_cant_play", a_file_that_isnt_media_cant_play),
         ("the_last_files_position_and_duration_dont_linger", the_last_files_position_and_duration_dont_linger),
+        ("an_answer_is_for_the_file_it_was_asked_about", an_answer_is_for_the_file_it_was_asked_about),
     ];
     if args.iter().any(|a| a == "--list") {
         for (name, _) in tests {
@@ -246,4 +247,34 @@ fn the_last_files_position_and_duration_dont_linger(dir: &Path) {
             _ => {}
         }
     }
+}
+
+/// `ask` answers without waiting, and an answer about one file is never taken for the next:
+/// loading another turns late answers away and drops untaken ones.
+fn an_answer_is_for_the_file_it_was_asked_about(dir: &Path) {
+    use alias_playback::{Event, Player};
+    let player = Player::new(&Options::cpu()).expect("libmpv");
+    let answered = |id: u32| {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if player.wait_event(Duration::from_millis(50)) == Some(Event::Answered(id)) {
+                return true;
+            }
+        }
+        false
+    };
+    player.ask(c"volume", 1).expect("ask");
+    assert!(answered(1), "an answer came");
+    assert!(player.answer(1).is_some_and(|v| v.starts_with("100")), "the volume");
+    assert_eq!(player.answer(1), None, "taken once");
+    // Asked, then another file loaded before the answer is read: it's turned away.
+    player.ask(c"volume", 2).expect("ask");
+    player.load(&sound(dir)).expect("load");
+    assert!(!answered(2), "a late answer about the last file");
+    assert_eq!(player.answer(2), None);
+    // Answered but never taken, then a load: dropped.
+    player.ask(c"volume", 3).expect("ask");
+    assert!(answered(3));
+    player.load(&sound(dir)).expect("load");
+    assert_eq!(player.answer(3), None, "dropped on load");
 }
