@@ -263,7 +263,28 @@ pub struct Started {
 /// Starts a player, as `helper::start` does, with `node` the render node of the compositor's
 /// card. `command` is the app's helper command, jailed or not, with its helper argument.
 /// With `debug`, the player sends libmpv's log as `log` messages.
-pub fn start(mut command: Command, file: File, node: OwnedFd, size: (u32, u32), debug: bool) -> std::io::Result<Started> {
+pub fn start(command: Command, file: File, node: OwnedFd, size: (u32, u32), debug: bool) -> std::io::Result<Started> {
+    start_with(command, Some(file), node, size, debug)
+}
+
+/// Starts a player with no file yet, warming up: OpenGL, libmpv and its renderer start now,
+/// so a file given later with `load` shows sooner. It says `hello` once it's ready.
+pub fn start_warm(command: Command, node: OwnedFd, size: (u32, u32), debug: bool) -> std::io::Result<Started> {
+    start_with(command, None, node, size, debug)
+}
+
+/// Gives a player started warm its file.
+pub fn load(socket: &OwnedFd, file: &File) -> std::io::Result<()> {
+    send(socket, "load", &[file.as_raw_fd()])
+}
+
+fn start_with(mut command: Command, file: Option<File>, node: OwnedFd, size: (u32, u32), debug: bool) -> std::io::Result<Started> {
+    let warm = file.is_none();
+    // Descriptor 3 is always something: the file, or nothing to read for a warm start.
+    let file = match file {
+        Some(file) => file,
+        None => File::open("/dev/null")?,
+    };
     let (ours, theirs) = socketpair()?;
     let high = |fd: RawFd| -> std::io::Result<OwnedFd> {
         // SAFETY: duplicating a descriptor we hold, taking ownership of a good result.
@@ -275,6 +296,9 @@ pub fn start(mut command: Command, file: File, node: OwnedFd, size: (u32, u32), 
     command.arg(size.0.clamp(1, MAX_W).to_string()).arg(size.1.clamp(1, MAX_H).to_string());
     if debug {
         command.arg("debug");
+    }
+    if warm {
+        command.arg("warm");
     }
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: only async-signal-safe calls.
@@ -316,6 +340,8 @@ struct Shared {
     held: [bool; SLOTS],
     size: (u32, u32),
     commands: Vec<String>,
+    /// A file to play from a `load` message, for a player started warm.
+    file: Option<OwnedFd>,
     gone: bool,
 }
 
@@ -340,7 +366,7 @@ impl Wake {
             None => self.ready.wait_while(shared, |s| !s.pending).unwrap_or_else(|e| e.into_inner()),
         };
         shared.pending = false;
-        Shared { pending: false, held: shared.held, size: shared.size, commands: std::mem::take(&mut shared.commands), gone: shared.gone }
+        Shared { pending: false, held: shared.held, size: shared.size, commands: std::mem::take(&mut shared.commands), file: shared.file.take(), gone: shared.gone }
     }
 }
 
@@ -352,7 +378,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let (Some(w), Some(h)) = (parse(0), parse(1)) else { std::process::exit(EXIT_BAD_START) };
     // `debug` after the size: libmpv's log goes to the app as `log` messages, for a player
     // that can't write a log file anywhere.
-    let debug = args.get(2).is_some_and(|a| a == "debug");
+    let debug = args.get(2..).is_some_and(|rest| rest.iter().any(|a| a == "debug"));
+    // `warm`: no file yet; it comes with a `load` message.
+    let warm = args.get(2..).is_some_and(|rest| rest.iter().any(|a| a == "warm"));
     if options.render != RenderPath::Gpu {
         std::process::exit(EXIT_BAD_START);
     }
@@ -414,7 +442,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let reading = socket.try_clone().unwrap_or_else(|_| std::process::exit(EXIT_CANT_PLAY));
     let for_reader = wake.clone();
     let spawned = std::thread::Builder::new().name("app".into()).spawn(move || {
-        while let Ok(Some((text, _))) = receive(&reading) {
+        while let Ok(Some((text, mut fds))) = receive(&reading) {
             for_reader.with(|shared| {
                 let mut words = text.split_ascii_whitespace();
                 match words.next() {
@@ -429,6 +457,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                             shared.size = (w.clamp(1, MAX_W), h.clamp(1, MAX_H));
                         }
                     }
+                    // Only the first: a second file before the first is loaded waits its turn.
+                    Some("load") if fds.len() == 1 && shared.file.is_none() => shared.file = fds.pop(),
                     _ => shared.commands.push(text.clone()),
                 }
             });
@@ -438,9 +468,12 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     if spawned.is_err() {
         std::process::exit(EXIT_CANT_PLAY);
     }
-    if player.load_fd(FD_FILE).is_err() {
+    if !warm && player.load_fd(FD_FILE).is_err() {
         std::process::exit(EXIT_CANT_PLAY);
     }
+    // The file loaded last, open for as long as libmpv may read it, and the one before, which
+    // libmpv may still be closing.
+    let mut files: [Option<OwnedFd>; 2] = [None, None];
 
     let mut targets: [Option<Target>; SLOTS] = [None, None, None];
     let mut next = 0usize;
@@ -460,6 +493,13 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
         let woken = wake.wait(deadline);
         if woken.gone {
             std::process::exit(0);
+        }
+        if let Some(file) = woken.file {
+            if player.load_fd(file.as_raw_fd()).is_err() {
+                say("cantplay");
+            }
+            (hardware, fell_back) = (false, false);
+            files = [Some(file), files[0].take()];
         }
         for command in &woken.commands {
             let mut words = command.split_ascii_whitespace();
@@ -511,10 +551,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                     // them isn't in the way of showing it.
                     if let Some(natural) = natural {
                         let size = fit(natural, woken.size);
-                        for slot in 0..SLOTS {
-                            if !woken.held[slot] {
-                                prepare(&gpu, &socket, &mut targets, slot, size);
-                            }
+                        for (slot, _) in woken.held.iter().enumerate().filter(|(_, held)| !**held) {
+                            prepare(&gpu, &socket, &mut targets, slot, size);
                         }
                     }
                 }
