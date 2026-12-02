@@ -418,6 +418,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let (mut hardware, mut fell_back) = (false, false);
     // A new frame not drawn yet, as every buffer was held; and the size of the last drawn.
     let (mut owed, mut drawn_size) = (false, None);
+    // A restart whose draw waits for the picture's size.
+    let mut pending_restart = false;
     loop {
         let deadline = (state.line() != reported).then_some(last_report + REPORT_EVERY);
         let woken = wake.wait(deadline);
@@ -432,6 +434,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             // A new file: its own decoder, frames and fallback. The last file's frame may still
             // be drawn before this one is loaded; that only starts this one a moment early.
             (fell_back, first_drawn, told_decoder, hardware, decoder, owed, drawn_size) = (false, false, false, false, None, false, None);
+            pending_restart = false;
             if player.load_fd(file.as_raw_fd()).is_err() {
                 say("cantplay");
             }
@@ -524,7 +527,11 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             }
         }
         // After the size is settled, which may have come in the same batch.
-        owed |= restarted && natural.is_some();
+        // A restart while the size is still unknown is kept until it's known.
+        pending_restart |= restarted;
+        if natural.is_some() {
+            owed |= std::mem::take(&mut pending_restart);
+        }
         // Drawn before the state is reported, so the last frame reaches the app before it
         // hears the video has ended.
         'draw: {

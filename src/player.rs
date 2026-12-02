@@ -164,7 +164,8 @@ pub(crate) struct Core {
     log: Mutex<Option<LogSink>>,
     /// Answers to `ask`, until they're taken.
     answers: Mutex<HashMap<u32, Option<String>>>,
-    /// Counts loads, so an answer about the last file isn't taken for this one.
+    /// Counts load requests. An answer asked for before the latest load request is turned
+    /// away. Changed only with `answers` locked, so a load and an answer don't interleave.
     generation: AtomicU64,
     /// Whether the file has stopped on its last frame, as last watched, for `play`.
     ended: AtomicBool,
@@ -250,8 +251,9 @@ impl Player {
         // A new file: answers about the last one, taken or not, are gone, and late ones are
         // turned away.
         if kind == Request::Load {
+            let mut answers = self.core.answers.lock().unwrap_or_else(|e| e.into_inner());
             self.core.generation.fetch_add(1, Ordering::Relaxed);
-            self.core.answers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            answers.clear();
         }
         let owned = words.iter().map(|w| CString::new(*w).map_err(|_| Error::Nul)).collect::<Result<Vec<_>, _>>()?;
         let mut pointers: Vec<*const c_char> = owned.iter().map(|w| w.as_ptr()).chain([std::ptr::null()]).collect();
@@ -268,6 +270,10 @@ impl Player {
     /// Asks for a property as text without waiting: `Event::Answered(id)` says the answer is
     /// ready, and `answer(id)` takes it. For a thread that draws, which mustn't wait on
     /// libmpv's core.
+    ///
+    /// An answer asked for before a later load request is turned away. One asked for after a
+    /// load request but before libmpv has opened that file can still be about the last
+    /// file: ask about a file once `Event::Loaded` has come.
     pub fn ask(&self, name: &CStr, id: u32) -> Result<(), Error> {
         // SAFETY: a live handle and a terminated name; libmpv copies it.
         let generation = self.core.generation.load(Ordering::Relaxed) & GENERATION_MASK;
@@ -420,20 +426,24 @@ impl Player {
             // the answer.
             ffi::EVENT_FILE_LOADED => {
                 // SAFETY: a live handle and a terminated name.
-                let code = unsafe { (self.core.lib.get_property_async)(self.core.handle, ASK_VIDEO, c"vid".as_ptr(), ffi::FORMAT_STRING) };
+                let generation = self.core.generation.load(Ordering::Relaxed) & GENERATION_MASK;
+                let code = unsafe { (self.core.lib.get_property_async)(self.core.handle, ASK_VIDEO | generation << 32, c"vid".as_ptr(), ffi::FORMAT_STRING) };
                 (code < 0).then_some(Event::Loaded { video: false })
             }
             ffi::EVENT_GET_PROPERTY_REPLY => {
                 // SAFETY: a reply's data is a property struct, as the caller says.
                 let text = unsafe { reply_text(event) };
-                if event.userdata == ASK_VIDEO {
-                    return Some(Event::Loaded { video: text.is_some_and(|v| v != "no") });
-                }
-                if event.userdata >> TAG_SHIFT != ASK >> TAG_SHIFT || (event.userdata >> 32) & GENERATION_MASK != self.core.generation.load(Ordering::Relaxed) & GENERATION_MASK {
+                let mut answers = self.core.answers.lock().unwrap_or_else(|e| e.into_inner());
+                // Asked for before the latest load request: about a file that's going.
+                if (event.userdata >> 32) & GENERATION_MASK != self.core.generation.load(Ordering::Relaxed) & GENERATION_MASK {
                     return None;
                 }
+                match event.userdata >> TAG_SHIFT {
+                    tag if tag == ASK_VIDEO >> TAG_SHIFT => return Some(Event::Loaded { video: text.is_some_and(|v| v != "no") }),
+                    tag if tag == ASK >> TAG_SHIFT => {}
+                    _ => return None,
+                }
                 let id = event.userdata as u32;
-                let mut answers = self.core.answers.lock().unwrap_or_else(|e| e.into_inner());
                 if answers.len() < MAX_ANSWERS || answers.contains_key(&id) {
                     answers.insert(id, text);
                 }
