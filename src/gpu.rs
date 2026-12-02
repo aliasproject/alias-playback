@@ -10,7 +10,7 @@
 //! GL headers.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// `XRGB8888`: what `wl_shm` frames use too, and every compositor takes.
 pub const FOURCC_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
@@ -443,6 +443,24 @@ pub fn first_render_node() -> Result<OwnedFd, String> {
     Err("no render node".into())
 }
 
+/// The same card's node opened again: a file description of its own, so GEM buffer handles
+/// made through it are its own too. Each driver on a card needs one: handles belong to the
+/// open file, so two drivers sharing one alias each other's buffers, and when one closes a
+/// handle, the other's buffer is gone with it. libmpv's VA-API decoder and OpenGL (Mesa) are
+/// two such drivers on Intel and AMD. Only the node's own name under /dev/dri is tried.
+pub fn reopen(node: &OwnedFd) -> Option<OwnedFd> {
+    let rdev = |fd: RawFd| {
+        // SAFETY: a zeroed stat is valid, and the descriptor is live.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut stat) } == 0 && stat.st_mode & libc::S_IFMT == libc::S_IFCHR).then_some(stat.st_rdev)
+    };
+    let device = rdev(node.as_raw_fd())?;
+    let minor = libc::minor(device);
+    let path = if minor >= 128 { format!("/dev/dri/renderD{minor}") } else { format!("/dev/dri/card{minor}") };
+    let file: OwnedFd = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?.into();
+    (rdev(file.as_raw_fd()) == Some(device)).then_some(file)
+}
+
 /// Who made the card behind a render node, from /sys.
 pub fn vendor(node: &OwnedFd) -> crate::options::Vendor {
     // SAFETY: a zeroed stat is valid, and the descriptor is live.
@@ -460,6 +478,26 @@ pub fn vendor(node: &OwnedFd) -> crate::options::Vendor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file description of its own: status flags set on one don't show on the other.
+    /// Skipped with no card (CI).
+    #[test]
+    fn a_reopened_node_is_the_same_card_opened_again() {
+        let Ok(node) = first_render_node() else {
+            eprintln!("skipped: no render node here");
+            return;
+        };
+        let again = reopen(&node).expect("opened again");
+        assert_ne!(node.as_raw_fd(), again.as_raw_fd());
+        // SAFETY: plain fcntl calls on live descriptors.
+        unsafe {
+            let flags = libc::fcntl(node.as_raw_fd(), libc::F_GETFL);
+            assert_eq!(libc::fcntl(node.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+            assert_eq!(libc::fcntl(again.as_raw_fd(), libc::F_GETFL) & libc::O_NONBLOCK, 0, "a description of its own, not a dup");
+        }
+        let not_a_card: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        assert!(reopen(&not_a_card).is_none(), "/dev/null is a character device, but not this card");
+    }
 
     /// Needs a graphics card, so it's left out of CI: `cargo test -- --ignored`.
     #[test]

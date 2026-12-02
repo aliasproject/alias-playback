@@ -355,7 +355,12 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) };
     // SAFETY: descriptors `start` put there, owned by nothing else in this process.
     let (socket, node) = unsafe { (OwnedFd::from_raw_fd(FD_SOCKET), OwnedFd::from_raw_fd(FD_NODE)) };
-    let node_fd = node.as_raw_fd();
+    // libmpv's VA-API decoder gets the card opened again, not OpenGL's descriptor: sharing
+    // one, Mesa and iHD closed each other's buffers, and Intel stopped decoding 1080p after
+    // a few frames ("Failed to end picture decode issue: 23"). As the jail grants only the
+    // card's node, the old one stays as the fallback.
+    let decoder_node = crate::gpu::reopen(&node);
+    let node_fd = decoder_node.as_ref().map_or(node.as_raw_fd(), |n| n.as_raw_fd());
     // First, while this is the only thread, so every thread libmpv and the drivers start
     // inherits it.
     if !lock_down() {
@@ -374,7 +379,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     };
     let (find, context) = gpu.proc_address();
     // SAFETY: the context is current on this thread for the life of the process, and the
-    // render node stays open inside `gpu`.
+    // render node stays open, inside `gpu` or in `decoder_node`, until it exits.
     let mpv_ready = began.elapsed();
     let Ok(mut render) = (unsafe { GlRender::new(&player, find, context, Native::RenderNode(node_fd)) }) else { std::process::exit(EXIT_CANT_PLAY) };
     let render_ready = began.elapsed();
@@ -439,6 +444,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let mut first_drawn = false;
     let mut wanted_paused = true;
     let mut told_decoder = false;
+    // Hardware decoding in use, and whether this file has already fallen back from it.
+    let (mut hardware, mut fell_back) = (false, false);
     loop {
         let deadline = (state.line() != reported).then_some(last_report + REPORT_EVERY);
         let woken = wake.wait(deadline);
@@ -507,6 +514,20 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 Event::Paused(p) => (state.paused, urgent) = (p, true),
                 Event::Volume(v) => (state.volume, urgent) = (v, true),
                 Event::Muted(m) => (state.muted, urgent) = (m, true),
+                // A hardware decoder that stops giving frames without an error ends the file
+                // early (Intel's iHD did, at 1080p). libmpv falls back to the CPU only on an
+                // error, so this does: the decoder starts again in software where the picture
+                // stopped, and the video plays on.
+                Event::Ended(true) if falls_back(hardware && !fell_back, state.position, state.duration) => {
+                    (hardware, fell_back, told_decoder) = (false, true, false);
+                    let _ = player.command(&[b"set", b"hwdec", b"no"]);
+                    if !wanted_paused {
+                        let _ = player.set_paused(false);
+                    }
+                    if debug {
+                        say(&format!("log fallback: hardware decoding ended at {:.3} s of {:.3} s; on in software", state.position, state.duration));
+                    }
+                }
                 Event::Ended(e) => {
                     (state.ended, urgent) = (e, true);
                     if debug && e && finishing.1 > 0 {
@@ -548,8 +569,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 }
                 if !told_decoder {
                     told_decoder = true;
-                    let decoder = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no").unwrap_or_else(|| "software".into());
-                    say(&format!("decoder {decoder}"));
+                    let current = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no");
+                    hardware = current.is_some();
+                    say(&format!("decoder {}", current.as_deref().unwrap_or("software")));
                 }
                 next = (slot + 1) % SLOTS;
             }
@@ -566,6 +588,14 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             last_report = Instant::now();
         }
     }
+}
+
+/// Whether a file that ended at `position` of `duration` seconds stopped early, and should
+/// go on in software: only with hardware decoding that hasn't fallen back already, and
+/// more than a second short of a known length. A file that really is shorter than it says
+/// (cut off while it was copied) costs one start in software before it ends there too.
+fn falls_back(hardware: bool, position: f64, duration: f64) -> bool {
+    hardware && duration > 0.0 && position + 1.0 < duration
 }
 
 /// Makes sure `slot` has a buffer of `size`, making and announcing a new one if not.
@@ -594,6 +624,14 @@ fn fit(natural: (f64, f64), wanted: (u32, u32)) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_decoding_that_ends_early_falls_back_once() {
+        assert!(falls_back(true, 0.233, 5.0), "Intel's iHD stopped after 7 frames of 150");
+        assert!(!falls_back(true, 4.967, 5.0), "the real end");
+        assert!(!falls_back(false, 0.233, 5.0), "software, or fallen back already");
+        assert!(!falls_back(true, 0.0, 0.0), "no known length");
+    }
 
     #[test]
     fn sensible_messages_parse() {
