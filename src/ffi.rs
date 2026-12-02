@@ -76,6 +76,15 @@ pub const EVENT_FILE_LOADED: c_int = 8;
 pub const EVENT_VIDEO_RECONFIG: c_int = 17;
 pub const EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const EVENT_PROPERTY_CHANGE: c_int = 22;
+pub const EVENT_LOG_MESSAGE: c_int = 2;
+
+#[repr(C)]
+pub struct EventLogMessage {
+    pub prefix: *const c_char,
+    pub level: *const c_char,
+    pub text: *const c_char,
+    pub log_level: c_int,
+}
 
 pub const END_FILE_ERROR: c_int = 4;
 
@@ -139,6 +148,7 @@ pub struct Library {
     pub render: unsafe extern "C" fn(Handle, *mut RenderParam) -> c_int,
     pub render_report_swap: unsafe extern "C" fn(Handle),
     pub render_free: unsafe extern "C" fn(Handle),
+    pub request_log_messages: unsafe extern "C" fn(Handle, *const c_char) -> c_int,
 }
 
 // SAFETY: a table of function pointers into a library that stays loaded for the process.
@@ -200,6 +210,7 @@ impl Library {
             render: sym!("mpv_render_context_render"),
             render_report_swap: sym!("mpv_render_context_report_swap"),
             render_free: sym!("mpv_render_context_free"),
+            request_log_messages: sym!("mpv_request_log_messages"),
         })
     }
 

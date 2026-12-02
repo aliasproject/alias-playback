@@ -63,7 +63,7 @@ fn main() {
     };
     command.arg(if flag("--hwdec") { name } else { "software" });
     let start = Instant::now();
-    let mut started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size).expect("the helper");
+    let mut started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size, std::env::var_os("GPU_PLAY_DEBUG").is_some()).expect("the helper");
     if gpu_helper::send(&started.socket, "play", &[]).is_err() {
         // Gone before it could be told to play: say how it ended.
         println!("the helper ended at once: {:?}", started.child.wait());

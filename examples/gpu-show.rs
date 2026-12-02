@@ -91,7 +91,7 @@ fn main() {
         Vendor::Other => "other",
     };
     command.arg(if flag("--hwdec") { name } else { "software" });
-    let started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size).expect("the helper");
+    let started = gpu_helper::start(command, File::open(&file).expect("the file"), node, size, false).expect("the helper");
     let helper_pid = started.child.id();
     let socket = started.socket;
     gpu_helper::send(&socket, "play", &[]).expect("play");

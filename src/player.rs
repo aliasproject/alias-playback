@@ -84,6 +84,7 @@ const WATCHED: &[(&CStr, c_int)] = &[
 ];
 
 type Wakeup = Box<dyn Fn() + Send + Sync>;
+type LogSink = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 /// The handle itself. It's destroyed when the last owner goes, so a render context, which
 /// holds one, is always freed before it.
@@ -98,6 +99,9 @@ pub(crate) struct Core {
     /// put when the list grows.
     #[allow(clippy::vec_box)]
     wakeups: Mutex<Vec<Box<Wakeup>>>,
+    /// Where libmpv's own log lines go, once asked for: for diagnosing a player that can't
+    /// write a log file anywhere, such as a jailed one.
+    log: Mutex<Option<LogSink>>,
 }
 
 // SAFETY: libmpv's client API may be called from any thread, and the one call that mustn't
@@ -131,7 +135,7 @@ impl Player {
         if handle.is_null() {
             return Err(Error::Mpv { doing: "starting libmpv".into(), reason: "out of memory".into() });
         }
-        let core = Core { lib, handle, events: Mutex::new(()), wakeups: Mutex::new(Vec::new()) };
+        let core = Core { lib, handle, events: Mutex::new(()), wakeups: Mutex::new(Vec::new()), log: Mutex::new(None) };
         for (name, value) in options.pairs() {
             core.set_option(name, value)?;
         }
@@ -277,6 +281,14 @@ impl Player {
         wakeups.push(boxed);
     }
 
+    /// Hands libmpv's log lines at `level` and above (`"warn"`, `"info"`, `"v"`) to `sink`, as
+    /// its module and text, from the thread that reads events.
+    pub fn on_log(&self, level: &CStr, sink: impl Fn(&str, &str) + Send + Sync + 'static) {
+        *self.core.log.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sink));
+        // SAFETY: a live handle and a terminated level name.
+        unsafe { (self.core.lib.request_log_messages)(self.core.handle, level.as_ptr()) };
+    }
+
     /// The next event if there is one, without waiting.
     pub fn next_event(&self) -> Option<Event> {
         self.wait_event(Duration::ZERO)
@@ -315,6 +327,16 @@ impl Player {
                 (end.reason == ffi::END_FILE_ERROR).then_some(Event::Failed)
             }
             ffi::EVENT_VIDEO_RECONFIG => Some(Event::VideoChanged),
+            ffi::EVENT_LOG_MESSAGE => {
+                // SAFETY: a log event's data is a log struct with terminated strings, as the
+                // caller says.
+                let message = unsafe { &*(event.data as *const ffi::EventLogMessage) };
+                if let Some(sink) = self.core.log.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    let text = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
+                    sink(&text(message.prefix), text(message.text).trim_end());
+                }
+                None
+            }
             ffi::EVENT_PLAYBACK_RESTART => Some(Event::Restarted),
             ffi::EVENT_PROPERTY_CHANGE => {
                 // SAFETY: a property event's data is a property struct, as the caller says.

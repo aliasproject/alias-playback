@@ -257,7 +257,8 @@ pub struct Started {
 
 /// Starts a player, as `helper::start` does, with `node` the render node of the compositor's
 /// card. `command` is the app's helper command, jailed or not, with its helper argument.
-pub fn start(mut command: Command, file: File, node: OwnedFd, size: (u32, u32)) -> std::io::Result<Started> {
+/// With `debug`, the player sends libmpv's log as `log` messages.
+pub fn start(mut command: Command, file: File, node: OwnedFd, size: (u32, u32), debug: bool) -> std::io::Result<Started> {
     let (ours, theirs) = socketpair()?;
     let high = |fd: RawFd| -> std::io::Result<OwnedFd> {
         // SAFETY: duplicating a descriptor we hold, taking ownership of a good result.
@@ -267,6 +268,9 @@ pub fn start(mut command: Command, file: File, node: OwnedFd, size: (u32, u32)) 
     let (file, theirs, node) = (high(file.as_raw_fd())?, high(theirs.as_raw_fd())?, high(node.as_raw_fd())?);
     let fds = [file.as_raw_fd(), theirs.as_raw_fd(), node.as_raw_fd()];
     command.arg(size.0.clamp(1, MAX_W).to_string()).arg(size.1.clamp(1, MAX_H).to_string());
+    if debug {
+        command.arg("debug");
+    }
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     // SAFETY: only async-signal-safe calls.
     unsafe {
@@ -341,6 +345,9 @@ impl Wake {
 pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: impl FnOnce() -> bool) -> ! {
     let parse = |i: usize| args.get(i).and_then(|a| a.parse::<u32>().ok());
     let (Some(w), Some(h)) = (parse(0), parse(1)) else { std::process::exit(EXIT_BAD_START) };
+    // `debug` after the size: libmpv's log goes to the app as `log` messages, for a player
+    // that can't write a log file anywhere.
+    let debug = args.get(2).is_some_and(|a| a == "debug");
     if options.render != RenderPath::Gpu {
         std::process::exit(EXIT_BAD_START);
     }
@@ -355,9 +362,11 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
         std::process::exit(sandbox_code);
     }
     // libmpv starts while the card's OpenGL does: the two take about 50 and 110 ms.
+    let began = Instant::now();
     let options = Options { start_paused: true, ..*options };
     let starting = std::thread::spawn(move || Player::new(&options));
     let Ok(gpu) = Gpu::new(node) else { std::process::exit(EXIT_CANT_PLAY) };
+    let gpu_ready = began.elapsed();
     let player = match starting.join() {
         Ok(Ok(player)) => player,
         Ok(Err(crate::player::Error::Load(_))) => std::process::exit(EXIT_NO_MPV),
@@ -366,10 +375,20 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let (find, context) = gpu.proc_address();
     // SAFETY: the context is current on this thread for the life of the process, and the
     // render node stays open inside `gpu`.
+    let mpv_ready = began.elapsed();
     let Ok(mut render) = (unsafe { GlRender::new(&player, find, context, Native::RenderNode(node_fd)) }) else { std::process::exit(EXIT_CANT_PLAY) };
+    let render_ready = began.elapsed();
+    // Where start-up and each frame's finish go, for `debug`.
+    let mut finishing = (Duration::ZERO, 0u32);
     let wake = Arc::new(Wake { shared: Mutex::new(Shared { size: (w.clamp(1, MAX_W), h.clamp(1, MAX_H)), ..Shared::default() }), ready: Condvar::new() });
     let (for_events, for_frames) = (wake.clone(), wake.clone());
     player.on_wakeup(move || for_events.with(|_| ()));
+    if debug && let Ok(logs) = socket.try_clone() {
+        player.on_log(c"v", move |module, text| {
+            let line: String = format!("log {module}: {text}").chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_MESSAGE - 1).collect();
+            let _ = send(&logs, &line, &[]);
+        });
+    }
     render.on_update(move || for_frames.with(|_| ()));
     let say = |text: &str| {
         if send(&socket, text, &[]).is_err() {
@@ -377,6 +396,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
         }
     };
     say("hello");
+    if debug {
+        say(&format!("log timing: OpenGL {} ms, libmpv {} ms, its renderer {} ms", gpu_ready.as_millis(), mpv_ready.as_millis(), render_ready.as_millis()));
+    }
     let reading = socket.try_clone().unwrap_or_else(|_| std::process::exit(EXIT_CANT_PLAY));
     let for_reader = wake.clone();
     let spawned = std::thread::Builder::new().name("app".into()).spawn(move || {
@@ -480,7 +502,12 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 Event::Paused(p) => (state.paused, urgent) = (p, true),
                 Event::Volume(v) => (state.volume, urgent) = (v, true),
                 Event::Muted(m) => (state.muted, urgent) = (m, true),
-                Event::Ended(e) => (state.ended, urgent) = (e, true),
+                Event::Ended(e) => {
+                    (state.ended, urgent) = (e, true);
+                    if debug && e && finishing.1 > 0 {
+                        say(&format!("log timing: finishing a frame took {:.2} ms on average over {} frames", finishing.0.as_secs_f64() * 1000.0 / f64::from(finishing.1), finishing.1));
+                    }
+                }
                 Event::Restarted => urgent = true,
             }
         }
@@ -500,7 +527,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             // SAFETY: the context is current and the framebuffer is this size.
             if unsafe { render.render(target.fbo as i32, fw as i32, fh as i32, GL_RGBA8, false) }.is_ok() {
                 // Whole before the app shows it. An explicit fence would let the card run ahead.
+                let finish = Instant::now();
                 gpu.finish();
+                finishing = (finishing.0 + finish.elapsed(), finishing.1 + 1);
                 render.report_swap();
                 wake.with(|shared| shared.held[slot] = true);
                 say(&format!("frame {slot}"));
