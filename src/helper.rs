@@ -598,6 +598,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let mut last_size = (0, 0);
     let mut have_video = false;
     let mut natural: Option<(f64, f64)> = None;
+    // The picture's size as libmpv reports it, never asked for: asking waits on libmpv's core,
+    // which may be waiting for this thread to draw.
+    let mut shown_size = (0.0, 0.0);
     loop {
         // Waits with no timer unless a position change is waiting to be reported.
         let line = state.line();
@@ -619,10 +622,17 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                     }
                 }
                 Event::Failed => said("cantplay"),
-                Event::VideoChanged => {
-                    natural = player.double(c"dwidth").zip(player.double(c"dheight")).filter(|n| n.0 > 0.0 && n.1 > 0.0);
+                Event::Width(w) => {
+                    shown_size.0 = w;
+                    natural = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
                     last_size = (0, 0);
                 }
+                Event::Height(h) => {
+                    shown_size.1 = h;
+                    natural = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
+                    last_size = (0, 0);
+                }
+                Event::VideoChanged | Event::Decoder(_) | Event::DecoderDrops(_) | Event::LateFrames(_) => {}
                 Event::Position(at) => state.position = at,
                 Event::Duration(d) => (state.duration, urgent) = (d, true),
                 Event::Paused(p) => (state.paused, urgent) = (p, true),

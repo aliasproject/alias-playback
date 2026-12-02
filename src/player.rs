@@ -69,6 +69,17 @@ pub enum Event {
     VideoChanged,
     /// Playing again after loading or a seek.
     Restarted,
+    /// The picture's width and height as shown, each on its own, or 0 while there's none.
+    /// Watched rather than asked for: asking waits on libmpv's core, which a render thread
+    /// mustn't do while the core may be waiting for it to draw.
+    Width(f64),
+    Height(f64),
+    /// How the video is being decoded: a hardware decoder's name, such as `nvdec` or `vaapi`,
+    /// `software`, or `None` while nothing is decoding.
+    Decoder(Option<&'static str>),
+    /// Frames dropped by the decoder, and frames the video output showed late.
+    DecoderDrops(u64),
+    LateFrames(u64),
     /// The player is shutting down.
     Shutdown,
 }
@@ -81,7 +92,21 @@ const WATCHED: &[(&CStr, c_int)] = &[
     (c"volume", ffi::FORMAT_DOUBLE),
     (c"mute", ffi::FORMAT_FLAG),
     (c"eof-reached", ffi::FORMAT_FLAG),
+    (c"dwidth", ffi::FORMAT_DOUBLE),
+    (c"dheight", ffi::FORMAT_DOUBLE),
+    (c"hwdec-current", ffi::FORMAT_STRING),
+    (c"frame-drop-count", ffi::FORMAT_DOUBLE),
+    (c"vo-delayed-frame-count", ffi::FORMAT_DOUBLE),
 ];
+
+/// libmpv's decoder names, as names that last: one not listed is still hardware decoding.
+fn decoder_name(name: &str) -> &'static str {
+    const KNOWN: &[&str] = &["nvdec", "nvdec-copy", "cuda", "cuda-copy", "vaapi", "vaapi-copy", "v4l2m2m", "v4l2m2m-copy", "vulkan", "vulkan-copy", "drm", "drm-copy", "vdpau", "vdpau-copy"];
+    match name {
+        "" | "no" => "software",
+        _ => KNOWN.iter().find(|known| **known == name).copied().unwrap_or("hardware"),
+    }
+}
 
 type Wakeup = Box<dyn Fn() + Send + Sync>;
 type LogSink = Box<dyn Fn(&str, &str) + Send + Sync>;
@@ -351,12 +376,24 @@ impl Player {
                         0 => Some(Event::Position(0.0)),
                         1 => Some(Event::Duration(0.0)),
                         5 => Some(Event::Ended(false)),
+                        6 => Some(Event::Width(0.0)),
+                        7 => Some(Event::Height(0.0)),
+                        8 => Some(Event::Decoder(None)),
+                        9 => Some(Event::DecoderDrops(0)),
+                        10 => Some(Event::LateFrames(0)),
                         _ => None,
                     };
                 }
                 let (_, format) = WATCHED.get(index)?;
                 if property.format != *format {
                     return None;
+                }
+                if *format == ffi::FORMAT_STRING {
+                    // SAFETY: a string property's data points at a terminated string, libmpv's
+                    // until the next wait.
+                    let text = unsafe { *(property.data as *const *const c_char) };
+                    let name = if text.is_null() { String::new() } else { unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned() };
+                    return (index == 8).then(|| Event::Decoder(Some(decoder_name(&name))));
                 }
                 // SAFETY: the format says what the data is, and it was checked above.
                 let (double, flag) = unsafe {
@@ -373,6 +410,10 @@ impl Player {
                     3 => number().map(|v| Event::Volume(v.min(100.0))),
                     4 => Some(Event::Muted(flag)),
                     5 => Some(Event::Ended(flag)),
+                    6 => number().map(Event::Width),
+                    7 => number().map(Event::Height),
+                    9 => number().map(|n| Event::DecoderDrops(n as u64)),
+                    10 => number().map(|n| Event::LateFrames(n as u64)),
                     _ => None,
                 }
             }
