@@ -499,7 +499,17 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                         say(&format!("log timing: finishing a frame took {:.2} ms on average over {} frames", finishing.0.as_secs_f64() * 1000.0 / f64::from(finishing.1), finishing.1));
                     }
                 }
-                Event::Restarted => urgent = true,
+                // libmpv gives up waiting for a frame to be drawn after a while (200 ms) and
+                // stops flagging it as new, though it's still the one on screen. That happens
+                // when this thread is held up in a call that waits on libmpv's core while the
+                // core waits on this thread: a cover's one frame comes at once, while
+                // `VideoChanged` asks for the size. Once playback (re)starts, the current
+                // frame is drawn whatever the flag says, so a lost wake-up can't leave the
+                // picture undrawn and the player paused for good.
+                Event::Restarted => {
+                    urgent = true;
+                    owed |= natural.is_some();
+                }
             }
         }
         // Drawn before the state is reported, so the last frame reaches the app before it
