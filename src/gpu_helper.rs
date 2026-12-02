@@ -481,6 +481,11 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                     }
                     if !video {
                         say("novideo");
+                        // Sound alone has no first frame to wait for: it starts now, if asked to.
+                        first_drawn = true;
+                        if !wanted_paused {
+                            let _ = player.set_paused(false);
+                        }
                     }
                 }
                 Event::Failed => say("cantplay"),
