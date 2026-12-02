@@ -277,7 +277,12 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) };
     // SAFETY: descriptors `start` put there, owned by nothing else in this process.
     let (socket, node) = unsafe { (OwnedFd::from_raw_fd(FD_SOCKET), OwnedFd::from_raw_fd(FD_NODE)) };
-    let node_fd = node.as_raw_fd();
+    // libmpv's VA-API decoder gets the card opened again, not OpenGL's descriptor: sharing
+    // one, Mesa and iHD closed each other's buffers, and Intel stopped decoding 1080p after
+    // a few frames ("Failed to end picture decode issue: 23"). As the jail grants only the
+    // card's node, the old one stays as the fallback.
+    let decoder_node = crate::gpu::reopen(&node);
+    let node_fd = decoder_node.as_ref().map_or(node.as_raw_fd(), |n| n.as_raw_fd());
     // First, while this is the only thread, so every thread libmpv and the drivers start
     // inherits it.
     if !lock_down() {
@@ -296,7 +301,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     };
     let (find, context) = gpu.proc_address();
     // SAFETY: the context is current on this thread for the life of the process, and the
-    // render node stays open inside `gpu`.
+    // render node stays open, inside `gpu` or in `decoder_node`, until it exits.
     let mpv_ready = began.elapsed();
     let Ok(mut render) = (unsafe { GlRender::new(&player, find, context, Native::RenderNode(node_fd)) }) else { std::process::exit(EXIT_CANT_PLAY) };
     let render_ready = began.elapsed();
