@@ -214,7 +214,7 @@ fn play_helper(reader: &alias_playback::gpu::Gpu, clip: &Path, vendor: alias_pla
     use alias_playback::gpu_helper::{self, Said};
     let exe = alias_playback::jail::own_exe().map_err(|e| e.to_string())?;
     let mut command = std::process::Command::new("bwrap");
-    command.args(alias_playback::jail::gpu_arguments(&exe, vendor)).arg(HELPER_ARG).arg(if hwdec { format!("{vendor:?}") } else { "software".into() });
+    command.args(alias_playback::jail::gpu_arguments(&exe, vendor, None)).arg(HELPER_ARG).arg(if hwdec { format!("{vendor:?}") } else { "software".into() });
     let node = alias_playback::gpu::first_render_node()?;
     let file = std::fs::File::open(clip).map_err(|e| e.to_string())?;
     let mut started = gpu_helper::start(command, file, node, (WIDTH as u32, HEIGHT as u32), false).map_err(|e| e.to_string())?;

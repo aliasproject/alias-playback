@@ -111,6 +111,13 @@ A jailed player: the app's `main` calls `helper::run(args, &options, SANDBOX_COD
 lock_down)` when started with its helper argument, and starts one with
 `helper::start(jail::command(HELPER_ARG, sound)?, file, size, sound)`.
 
+A jailed GPU player (`gpu_helper`) is started with `jail::gpu_arguments(exe, vendor,
+jail::sound_socket().as_deref())` and plays sound with `Audio::Pulse`. That binds the
+session's PulseAudio socket read-only, as the CPU helper does, and never PipeWire's own
+socket. Once a file has loaded, it says the file's title, artist and album, if it has them,
+as `meta` messages, cleaned by `gpu_helper::clean_meta`. Control characters, bidirectional
+overrides, isolates and marks are taken out, and each tag is cut to 160 bytes.
+
 ## Checks
 
 ```sh

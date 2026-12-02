@@ -72,8 +72,12 @@ pub fn arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> 
 /// gets, plus that card's device files, which drawing and decoding on it need, and nothing
 /// for any other maker. That's the drivers' attack surface too, which Mike accepted for this
 /// (2026-12-02).
-pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor) -> Vec<String> {
-    let mut args = arguments(executable, None);
+///
+/// With `sound_socket` (see [`sound_socket`]), the session's PulseAudio socket goes in
+/// read-only, as for the CPU helper, and the player should use `Audio::Pulse`. PipeWire's own
+/// socket is never bound: its clients reach every stream, screen casts and cameras included.
+pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor, sound_socket: Option<&Path>) -> Vec<String> {
+    let mut args = arguments(executable, sound_socket);
     let run = args.len() - 2;
     // A user namespace of the jail's own. The helper's seccomp filter (`forbid_memory_writes`)
     // keeps it from making another inside: one would give back the privileges the jail drops,
@@ -320,7 +324,7 @@ mod tests {
     fn only_nvidia_gets_proc_and_its_devices() {
         use crate::options::Vendor;
         for vendor in [Vendor::Nvidia, Vendor::Amd, Vendor::Intel, Vendor::Apple, Vendor::Other] {
-            let text = gpu_arguments(Path::new("/opt/app"), vendor).join(" ");
+            let text = gpu_arguments(Path::new("/opt/app"), vendor, None).join(" ");
             let nvidia = vendor == Vendor::Nvidia;
             assert_eq!(text.contains("--proc /proc"), nvidia, "{vendor:?}");
             assert_eq!(text.contains("/dev/nvidia"), nvidia, "{vendor:?}");
@@ -328,6 +332,16 @@ mod tests {
             assert!(text.contains("--unshare-user") && !text.contains("--disable-userns"), "--disable-userns can't start in an LXC container");
             assert!(!text.contains("/dev/video"), "no camera or other V4L2 devices");
             assert!(text.ends_with("-- /playback-helper"), "{vendor:?}");
+            assert!(!text.contains("PULSE_SERVER") && !text.contains("pipewire"), "no socket, no sound");
+            let with_sound = gpu_arguments(Path::new("/opt/app"), vendor, Some(Path::new("/run/user/1000/pulse/native"))).join(" ");
+            assert!(with_sound.contains("--ro-bind /run/user/1000/pulse/native /sound-server") && with_sound.contains("--setenv PULSE_SERVER unix:/sound-server"), "{vendor:?}");
+            assert!(with_sound.contains("--unshare-user") && with_sound.ends_with("-- /playback-helper"), "sound loosens nothing else: {vendor:?}");
+            assert_eq!(
+                with_sound.replace(" --ro-bind /run/user/1000/pulse/native /sound-server --setenv PULSE_SERVER unix:/sound-server", ""),
+                text,
+                "sound adds the socket and nothing else: {vendor:?}"
+            );
+            assert!(!with_sound.contains("pipewire-0"), "PipeWire's own socket is never bound");
         }
     }
 
@@ -342,10 +356,17 @@ mod tests {
             eprintln!("skipped: no bubblewrap with user namespaces, or no /dev/dri, here");
             return;
         }
-        let args = gpu_arguments(&std::env::current_exe().expect("own path"), crate::options::Vendor::Other);
-        let inside = Command::new("bwrap").args(&args).args(["--ignored", "--exact", "jail::tests::in_the_gpu_jail", "--test-threads=1", "--nocapture"]).output().expect("bubblewrap");
-        let said = String::from_utf8_lossy(&inside.stdout);
-        assert!(inside.status.success() && said.contains("1 passed"), "inside the jail:\n{said}{}", String::from_utf8_lossy(&inside.stderr));
+        // With sound too: the sound socket's bind loosens nothing. A plain file stands in for
+        // the socket, as bubblewrap binds any file.
+        let socket = std::env::temp_dir().join(format!("alias-playback-sound-{}", std::process::id()));
+        std::fs::write(&socket, b"").unwrap();
+        for sound in [None, Some(socket.as_path())] {
+            let args = gpu_arguments(&std::env::current_exe().expect("own path"), crate::options::Vendor::Other, sound);
+            let inside = Command::new("bwrap").args(&args).args(["--ignored", "--exact", "jail::tests::in_the_gpu_jail", "--test-threads=1", "--nocapture"]).output().expect("bubblewrap");
+            let said = String::from_utf8_lossy(&inside.stdout);
+            assert!(inside.status.success() && said.contains("1 passed"), "inside the jail, sound {sound:?}:\n{said}{}", String::from_utf8_lossy(&inside.stderr));
+        }
+        std::fs::remove_file(socket).unwrap();
     }
 
     /// Run inside the GPU jail by `the_gpu_jail_cant_make_a_user_namespace`. The jail alone lets

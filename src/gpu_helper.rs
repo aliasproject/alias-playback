@@ -69,10 +69,105 @@ pub enum Said {
     Decoder(String),
     NoVideo,
     CantPlay,
+    /// A tag from the file, once it's loaded: its title, artist or album, cleaned by
+    /// [`clean_meta`]. Only tags the file has are said.
+    Meta(MetaField, String),
+}
+
+/// The tags a player says, for an app's music view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaField {
+    Title,
+    Artist,
+    Album,
+}
+
+impl MetaField {
+    pub const ALL: [MetaField; 3] = [MetaField::Title, MetaField::Artist, MetaField::Album];
+
+    /// The word in a `meta` message.
+    pub fn word(self) -> &'static str {
+        match self {
+            MetaField::Title => "title",
+            MetaField::Artist => "artist",
+            MetaField::Album => "album",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.word() == word)
+    }
+
+    /// The id its `Player::ask` goes by.
+    fn ask_id(self) -> u32 {
+        match self {
+            MetaField::Title => 1,
+            MetaField::Artist => 2,
+            MetaField::Album => 3,
+        }
+    }
+
+    fn from_ask_id(id: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.ask_id() == id)
+    }
+
+    /// libmpv's property for the tag. Tag names are matched without regard to case, so
+    /// Vorbis's `TITLE` and ID3's `title` both answer.
+    fn property(self) -> &'static std::ffi::CStr {
+        match self {
+            MetaField::Title => c"metadata/by-key/title",
+            MetaField::Artist => c"metadata/by-key/artist",
+            MetaField::Album => c"metadata/by-key/album",
+        }
+    }
+}
+
+/// The `Player::ask` id for the video track, which confirms a file has no picture. Apart
+/// from the tags' ids (1 to 3).
+const VID_ASK: u32 = 4;
+
+/// The most of a tag that's kept, in bytes (cut at a character's edge). With `meta album `
+/// before it, a message stays well inside a packet.
+pub const META_MAX: usize = 160;
+
+/// A tag as an app may show and speak it: control characters, bidirectional overrides,
+/// isolates and marks, and line and paragraph separators taken out, runs of white space made
+/// one space, trimmed, and cut to [`META_MAX`] bytes. A tag is the file's own text, so
+/// nothing in it may reorder or break the line it's drawn on.
+pub fn clean_meta(text: &str) -> String {
+    let unwanted = |c: char| c.is_control() || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}');
+    let mut out = String::new();
+    for word in text.split(|c: char| c.is_whitespace()).map(|w| w.chars().filter(|c| !unwanted(*c)).collect::<String>()).filter(|w| !w.is_empty()) {
+        let gap = usize::from(!out.is_empty());
+        if out.len() + gap + word.len() > META_MAX {
+            if out.len() + gap < META_MAX {
+                if gap == 1 {
+                    out.push(' ');
+                }
+                for c in word.chars() {
+                    if out.len() + c.len_utf8() > META_MAX {
+                        break;
+                    }
+                    out.push(c);
+                }
+            }
+            break;
+        }
+        if gap == 1 {
+            out.push(' ');
+        }
+        out.push_str(&word);
+    }
+    out.trim_end().to_owned()
 }
 
 /// A message from the player, or `None` if it isn't a sensible one.
 pub fn parse_said(line: &str) -> Option<Said> {
+    if let Some(rest) = line.strip_prefix("meta ") {
+        let (word, text) = rest.split_once(' ')?;
+        let text = clean_meta(text);
+        return (!text.is_empty()).then_some(Said::Meta(MetaField::from_word(word)?, text));
+    }
     let words: Vec<&str> = line.split_ascii_whitespace().collect();
     let n = |i: usize| words.get(i)?.parse::<u64>().ok();
     let small = |i: usize| u32::try_from(n(i)?).ok();
@@ -466,12 +561,39 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             match event {
                 Event::Shutdown => std::process::exit(0),
                 Event::Loaded { video } => {
+                    // The file's tags, asked for without waiting on libmpv's core (a wait here
+                    // stalled a song's cover): each is said when its answer comes.
+                    for field in MetaField::ALL {
+                        let _ = player.ask(field.property(), field.ask_id());
+                    }
+                    // No picture: confirmed by asking the file now loading, as a late Loaded
+                    // about the previous file can still arrive (its answer would be this
+                    // file's). Only that answer starts sound alone.
                     if !video {
-                        say("novideo");
+                        let _ = player.ask(c"vid", VID_ASK);
                     }
                 }
                 Event::Failed | Event::Refused(Request::Load) => say("cantplay"),
-                Event::Refused(_) | Event::Answered(_) => {}
+                Event::Answered(VID_ASK) => {
+                    let none = player.answer(VID_ASK).is_some_and(|v| v == "no");
+                    if none && !first_drawn {
+                        say("novideo");
+                        // Sound alone has no first frame to wait for: it starts now, if asked to.
+                        first_drawn = true;
+                        if !wanted_paused {
+                            let _ = player.set_paused(false);
+                        }
+                    }
+                }
+                Event::Answered(id) => {
+                    if let Some(field) = MetaField::from_ask_id(id) {
+                        let text = player.answer(id).map(|t| clean_meta(&t)).unwrap_or_default();
+                        if !text.is_empty() {
+                            say(&format!("meta {} {text}", field.word()));
+                        }
+                    }
+                }
+                Event::Refused(_) => {}
                 Event::VideoChanged => {}
                 // Width and height come one at a time: the size is settled after the batch.
                 Event::Width(w) => shown_size.0 = w,
@@ -652,6 +774,49 @@ mod tests {
         let buffer = Said::Buffer { slot: 1, width: 1920, height: 1080, fourcc: crate::gpu::FOURCC_XRGB8888, modifier: 0, stride: 7680, offset: 0 };
         assert_eq!(parse_said(&format!("buffer 1 1920 1080 {} 0 7680 0", crate::gpu::FOURCC_XRGB8888)), Some(buffer));
         assert!(matches!(parse_said("state 1 2 0 100 0 0"), Some(Said::State(_))));
+    }
+
+    #[test]
+    fn each_tag_has_its_own_ask_id() {
+        for f in MetaField::ALL {
+            assert_eq!(MetaField::from_ask_id(f.ask_id()), Some(f));
+            assert_ne!(f.ask_id(), VID_ASK);
+        }
+        assert_eq!(MetaField::from_ask_id(0), None);
+    }
+
+    #[test]
+    fn tags_are_said_cleaned() {
+        assert_eq!(parse_said("meta title Night Drive"), Some(Said::Meta(MetaField::Title, "Night Drive".into())));
+        assert_eq!(parse_said("meta artist  The\tTest   Signals "), Some(Said::Meta(MetaField::Artist, "The Test Signals".into())));
+        assert_eq!(parse_said("meta album Calibration"), Some(Said::Meta(MetaField::Album, "Calibration".into())));
+        assert_eq!(parse_said("meta genre Rock"), None, "only the three tags");
+        assert_eq!(parse_said("meta title \u{202E}\u{0007}"), None, "nothing left to show");
+        assert_eq!(parse_said("meta title"), None);
+    }
+
+    #[test]
+    fn control_and_bidi_characters_are_stripped() {
+        assert_eq!(clean_meta("a\u{0}b\u{1b}[31mc\u{7f}d"), "ab[31mcd");
+        assert_eq!(clean_meta("line\none\r\ntwo\u{2028}three\u{2029}four"), "line one two three four");
+        for bidi in ['\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}'] {
+            assert_eq!(clean_meta(&format!("evil{bidi}gpj.exe")), "evilgpj.exe", "U+{:04X}", bidi as u32);
+        }
+        assert_eq!(clean_meta("  Ünïcödé  名前  "), "Ünïcödé 名前", "other text is kept");
+    }
+
+    #[test]
+    fn tags_are_capped_at_a_character_edge() {
+        let long = "é".repeat(200);
+        let cut = clean_meta(&long);
+        assert!(cut.len() <= META_MAX && cut.len() >= META_MAX - 1);
+        assert!(cut.chars().all(|c| c == 'é'));
+        let words = "word ".repeat(100);
+        let cut = clean_meta(&words);
+        assert!(cut.len() <= META_MAX && !cut.ends_with(' '));
+        assert!(format!("meta album {}", clean_meta(&"x".repeat(1000))).len() < MAX_MESSAGE);
+        let line = format!("meta title {}", "y".repeat(400));
+        assert_eq!(parse_said(&line), Some(Said::Meta(MetaField::Title, "y".repeat(META_MAX))));
     }
 
     #[test]
