@@ -399,6 +399,42 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 Event::Restarted => urgent = true,
             }
         }
+        // Drawn before the state is reported, so the last frame reaches the app before it
+        // hears the video has ended.
+        'draw: {
+            if !render.new_frame() {
+                break 'draw;
+            }
+            let Some(natural) = natural else { break 'draw };
+            let (fw, fh) = fit(natural, woken.size);
+            // The next buffer the app isn't holding. With none free, this frame is skipped and
+            // libmpv counts it as late.
+            let Some(slot) = (0..SLOTS).map(|i| (next + i) % SLOTS).find(|s| !woken.held[*s]) else { break 'draw };
+            prepare(&gpu, &socket, &mut targets, slot, (fw, fh));
+            let target = targets[slot].as_ref().expect("made above");
+            // SAFETY: the context is current and the framebuffer is this size.
+            if unsafe { render.render(target.fbo as i32, fw as i32, fh as i32, GL_RGBA8, false) }.is_ok() {
+                // Whole before the app shows it. An explicit fence would let the card run ahead.
+                gpu.finish();
+                render.report_swap();
+                wake.with(|shared| shared.held[slot] = true);
+                say(&format!("frame {slot}"));
+                // Held paused until now, so the first frame is drawn without hurrying and none is
+                // dropped while the decoder and the card warm up.
+                if !first_drawn {
+                    first_drawn = true;
+                    if !wanted_paused {
+                        let _ = player.set_paused(false);
+                    }
+                }
+                if !told_decoder {
+                    told_decoder = true;
+                    let decoder = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no").unwrap_or_else(|| "software".into());
+                    say(&format!("decoder {decoder}"));
+                }
+                next = (slot + 1) % SLOTS;
+            }
+        }
         let line = state.line();
         if line != reported && (urgent || last_report.elapsed() >= REPORT_EVERY) {
             say(&line);
@@ -409,38 +445,6 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             }
             reported = line;
             last_report = Instant::now();
-        }
-        if !render.new_frame() {
-            continue;
-        }
-        let Some(natural) = natural else { continue };
-        let (fw, fh) = fit(natural, woken.size);
-        // The next buffer the app isn't holding. With none free, this frame is skipped and
-        // libmpv counts it as late.
-        let Some(slot) = (0..SLOTS).map(|i| (next + i) % SLOTS).find(|s| !woken.held[*s]) else { continue };
-        prepare(&gpu, &socket, &mut targets, slot, (fw, fh));
-        let target = targets[slot].as_ref().expect("made above");
-        // SAFETY: the context is current and the framebuffer is this size.
-        if unsafe { render.render(target.fbo as i32, fw as i32, fh as i32, GL_RGBA8, false) }.is_ok() {
-            // Whole before the app shows it. An explicit fence would let the card run ahead.
-            gpu.finish();
-            render.report_swap();
-            wake.with(|shared| shared.held[slot] = true);
-            say(&format!("frame {slot}"));
-            // Held paused until now, so the first frame is drawn without hurrying and none is
-            // dropped while the decoder and the card warm up.
-            if !first_drawn {
-                first_drawn = true;
-                if !wanted_paused {
-                    let _ = player.set_paused(false);
-                }
-            }
-            if !told_decoder {
-                told_decoder = true;
-                let decoder = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no").unwrap_or_else(|| "software".into());
-                say(&format!("decoder {decoder}"));
-            }
-            next = (slot + 1) % SLOTS;
         }
     }
 }
