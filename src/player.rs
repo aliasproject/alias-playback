@@ -1,9 +1,11 @@
 //! A libmpv player: setting it up, telling it what to do, and hearing what it does.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,9 +82,36 @@ pub enum Event {
     /// Frames dropped by the decoder, and frames the video output showed late.
     DecoderDrops(u64),
     LateFrames(u64),
+    /// libmpv turned down something it was asked to do. Requests return before libmpv has
+    /// done them, so a refusal comes here.
+    Refused(Request),
+    /// The answer to `Player::ask` with this id is ready: take it with `Player::answer`.
+    Answered(u32),
     /// The player is shutting down.
     Shutdown,
 }
+
+/// What a refused request was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    Command,
+    Load,
+    Pause,
+    Seek,
+    Volume,
+    Mute,
+}
+
+impl Request {
+    const ALL: [Request; 6] = [Request::Command, Request::Load, Request::Pause, Request::Seek, Request::Volume, Request::Mute];
+}
+
+/// The number libmpv hands back with a reply: the watched properties use 1 and up; a request
+/// is `REQUEST` plus its kind, and an `ask` is `ASK` plus its id.
+const REQUEST: u64 = 1 << 32;
+const ASK: u64 = 2 << 32;
+/// The internal ask for `vid`, which says whether a loaded file has a picture.
+const ASK_VIDEO: u64 = 3 << 32;
 
 /// The properties every app watches, by the number libmpv hands back with each change.
 const WATCHED: &[(&CStr, c_int)] = &[
@@ -127,6 +156,10 @@ pub(crate) struct Core {
     /// Where libmpv's own log lines go, once asked for: for diagnosing a player that can't
     /// write a log file anywhere, such as a jailed one.
     log: Mutex<Option<LogSink>>,
+    /// Answers to `ask`, until they're taken.
+    answers: Mutex<HashMap<u32, Option<String>>>,
+    /// Whether the file has stopped on its last frame, as last watched, for `play`.
+    ended: AtomicBool,
 }
 
 // SAFETY: libmpv's client API may be called from any thread, and the one call that mustn't
@@ -160,7 +193,7 @@ impl Player {
         if handle.is_null() {
             return Err(Error::Mpv { doing: "starting libmpv".into(), reason: "out of memory".into() });
         }
-        let core = Core { lib, handle, events: Mutex::new(()), wakeups: Mutex::new(Vec::new()), log: Mutex::new(None) };
+        let core = Core { lib, handle, events: Mutex::new(()), wakeups: Mutex::new(Vec::new()), log: Mutex::new(None), answers: Mutex::new(HashMap::new()), ended: AtomicBool::new(false) };
         for (name, value) in options.pairs() {
             core.set_option(name, value)?;
         }
@@ -188,11 +221,20 @@ impl Player {
 
     /// Runs a command, such as `["seek", "5", "relative"]`. Each word is passed as it is,
     /// so a file name needs no quoting.
+    ///
+    /// Requests (this, loading, pause, seeking, volume and mute) return once libmpv has them,
+    /// without waiting for libmpv's core: a thread that draws can't wait on the core, which
+    /// may be waiting for it to draw. One libmpv then turns down comes as `Event::Refused`.
     pub fn command(&self, words: &[&[u8]]) -> Result<(), Error> {
+        self.request(Request::Command, words)
+    }
+
+    fn request(&self, kind: Request, words: &[&[u8]]) -> Result<(), Error> {
         let owned = words.iter().map(|w| CString::new(*w).map_err(|_| Error::Nul)).collect::<Result<Vec<_>, _>>()?;
         let mut pointers: Vec<*const c_char> = owned.iter().map(|w| w.as_ptr()).chain([std::ptr::null()]).collect();
-        // SAFETY: a live handle and a null-terminated list of strings that outlive the call.
-        let code = unsafe { (self.core.lib.command)(self.core.handle, pointers.as_mut_ptr()) };
+        // SAFETY: a live handle and a null-terminated list of strings that outlive the call;
+        // libmpv copies them.
+        let code = unsafe { (self.core.lib.command_async)(self.core.handle, REQUEST + kind as u64, pointers.as_mut_ptr()) };
         if code < 0 {
             let doing = words.iter().map(|w| String::from_utf8_lossy(w)).collect::<Vec<_>>().join(" ");
             return Err(Error::Mpv { doing, reason: self.core.lib.describe(code) });
@@ -200,53 +242,71 @@ impl Player {
         Ok(())
     }
 
+    /// Asks for a property as text without waiting: `Event::Answered(id)` says the answer is
+    /// ready, and `answer(id)` takes it. For a thread that draws, which mustn't wait on
+    /// libmpv's core.
+    pub fn ask(&self, name: &CStr, id: u32) -> Result<(), Error> {
+        // SAFETY: a live handle and a terminated name; libmpv copies it.
+        let code = unsafe { (self.core.lib.get_property_async)(self.core.handle, ASK + u64::from(id), name.as_ptr(), ffi::FORMAT_STRING) };
+        self.check(code, name)
+    }
+
+    /// The answer to `ask` with `id`, once `Event::Answered(id)` has come: `None` if the
+    /// property wasn't available, or it was already taken.
+    pub fn answer(&self, id: u32) -> Option<String> {
+        self.core.answers.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).flatten()
+    }
+
     /// Opens a file, in place of whatever was playing. Always as a file: a relative path
     /// such as `http://host/x` or `edl://...` is a file of that name in the current folder,
     /// not something for libmpv to fetch or build.
     pub fn load(&self, path: &Path) -> Result<(), Error> {
-        self.command(&[b"loadfile", as_file(path).as_os_str().as_bytes()])
+        self.request(Request::Load, &[b"loadfile", as_file(path).as_os_str().as_bytes()])
     }
 
     /// Opens a file this process has open, for a player that can't see the file system.
     pub fn load_fd(&self, fd: RawFd) -> Result<(), Error> {
-        self.command(&[b"loadfile", format!("fd://{fd}").as_bytes()])
+        self.request(Request::Load, &[b"loadfile", format!("fd://{fd}").as_bytes()])
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), Error> {
-        self.set_flag(c"pause", paused)
+        self.request(Request::Pause, &[b"set", b"pause", if paused { b"yes" } else { b"no" }])
     }
 
     /// Plays, from the start if it had stopped on its last frame: what a play button does.
     pub fn play(&self) -> Result<(), Error> {
-        if self.flag(c"eof-reached") == Some(true) {
-            self.command(&[b"seek", b"0", b"absolute"])?;
+        // As last watched: asking would wait on the core. Requests run in order, so the
+        // seek comes before the unpause.
+        if self.core.ended.load(Ordering::Relaxed) {
+            self.request(Request::Seek, &[b"seek", b"0", b"absolute"])?;
         }
         self.set_paused(false)
     }
 
     pub fn seek_by(&self, seconds: f64) -> Result<(), Error> {
-        self.command(&[b"seek", format!("{seconds:.3}").as_bytes(), b"relative"])
+        self.request(Request::Seek, &[b"seek", format!("{seconds:.3}").as_bytes(), b"relative"])
     }
 
     pub fn seek_to(&self, seconds: f64) -> Result<(), Error> {
-        self.command(&[b"seek", format!("{:.3}", seconds.max(0.0)).as_bytes(), b"absolute"])
+        self.request(Request::Seek, &[b"seek", format!("{:.3}", seconds.max(0.0)).as_bytes(), b"absolute"])
     }
 
     /// To a share of the way through, from 0 to 1.
     pub fn seek_to_fraction(&self, fraction: f64) -> Result<(), Error> {
-        self.command(&[b"seek", format!("{:.3}", fraction.clamp(0.0, 1.0) * 100.0).as_bytes(), b"absolute-percent"])
+        self.request(Request::Seek, &[b"seek", format!("{:.3}", fraction.clamp(0.0, 1.0) * 100.0).as_bytes(), b"absolute-percent"])
     }
 
     /// 0 to 100.
     pub fn set_volume(&self, volume: f64) -> Result<(), Error> {
-        self.set_double(c"volume", volume.clamp(0.0, 100.0))
+        self.request(Request::Volume, &[b"set", b"volume", format!("{:.3}", volume.clamp(0.0, 100.0)).as_bytes()])
     }
 
     pub fn set_muted(&self, muted: bool) -> Result<(), Error> {
-        self.set_flag(c"mute", muted)
+        self.request(Request::Mute, &[b"set", b"mute", if muted { b"yes" } else { b"no" }])
     }
 
-    /// A property as text, or `None` if it isn't available now.
+    /// A property as text, or `None` if it isn't available now. This waits on libmpv's core:
+    /// a thread that draws uses `ask` instead.
     pub fn get(&self, name: &CStr) -> Option<String> {
         // SAFETY: a live handle and a terminated name. libmpv's string is copied, then freed
         // as it asks.
@@ -275,22 +335,9 @@ impl Player {
         (code >= 0).then_some(value != 0)
     }
 
-    fn set_flag(&self, name: &CStr, value: bool) -> Result<(), Error> {
-        let mut value = c_int::from(value);
-        // SAFETY: a live handle, and an int for a flag.
-        let code = unsafe { (self.core.lib.set_property)(self.core.handle, name.as_ptr(), ffi::FORMAT_FLAG, &mut value as *mut c_int as *mut c_void) };
-        self.check(code, name)
-    }
-
-    fn set_double(&self, name: &CStr, mut value: f64) -> Result<(), Error> {
-        // SAFETY: a live handle, and a double for a double.
-        let code = unsafe { (self.core.lib.set_property)(self.core.handle, name.as_ptr(), ffi::FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void) };
-        self.check(code, name)
-    }
-
     fn check(&self, code: c_int, name: &CStr) -> Result<(), Error> {
         if code < 0 {
-            return Err(Error::Mpv { doing: format!("setting {}", name.to_string_lossy()), reason: self.core.lib.describe(code) });
+            return Err(Error::Mpv { doing: format!("asking for {}", name.to_string_lossy()), reason: self.core.lib.describe(code) });
         }
         Ok(())
     }
@@ -345,7 +392,27 @@ impl Player {
     unsafe fn translate(&self, event: &ffi::Event) -> Option<Event> {
         match event.id {
             ffi::EVENT_SHUTDOWN => Some(Event::Shutdown),
-            ffi::EVENT_FILE_LOADED => Some(Event::Loaded { video: self.get(c"vid").is_some_and(|v| v != "no") }),
+            // Whether it has a picture is asked for without waiting, and `Loaded` comes with
+            // the answer.
+            ffi::EVENT_FILE_LOADED => {
+                // SAFETY: a live handle and a terminated name.
+                let code = unsafe { (self.core.lib.get_property_async)(self.core.handle, ASK_VIDEO, c"vid".as_ptr(), ffi::FORMAT_STRING) };
+                (code < 0).then_some(Event::Loaded { video: false })
+            }
+            ffi::EVENT_GET_PROPERTY_REPLY => {
+                // SAFETY: a reply's data is a property struct, as the caller says.
+                let text = unsafe { reply_text(event) };
+                if event.userdata == ASK_VIDEO {
+                    return Some(Event::Loaded { video: text.is_some_and(|v| v != "no") });
+                }
+                let id = u32::try_from(event.userdata.checked_sub(ASK)?).ok()?;
+                self.core.answers.lock().unwrap_or_else(|e| e.into_inner()).insert(id, text);
+                Some(Event::Answered(id))
+            }
+            ffi::EVENT_COMMAND_REPLY | ffi::EVENT_SET_PROPERTY_REPLY => {
+                let kind = event.userdata.checked_sub(REQUEST).and_then(|k| Request::ALL.get(usize::try_from(k).ok()?).copied())?;
+                (event.error < 0).then_some(Event::Refused(kind))
+            }
             ffi::EVENT_END_FILE => {
                 // SAFETY: an end-file event's data is an end-file struct, as the caller says.
                 let end = unsafe { &*(event.data as *const ffi::EventEndFile) };
@@ -375,7 +442,10 @@ impl Player {
                     return match index {
                         0 => Some(Event::Position(0.0)),
                         1 => Some(Event::Duration(0.0)),
-                        5 => Some(Event::Ended(false)),
+                        5 => {
+                            self.core.ended.store(false, Ordering::Relaxed);
+                            Some(Event::Ended(false))
+                        }
                         6 => Some(Event::Width(0.0)),
                         7 => Some(Event::Height(0.0)),
                         8 => Some(Event::Decoder(None)),
@@ -409,7 +479,10 @@ impl Player {
                     2 => Some(Event::Paused(flag)),
                     3 => number().map(|v| Event::Volume(v.min(100.0))),
                     4 => Some(Event::Muted(flag)),
-                    5 => Some(Event::Ended(flag)),
+                    5 => {
+                        self.core.ended.store(flag, Ordering::Relaxed);
+                        Some(Event::Ended(flag))
+                    }
                     6 => number().map(Event::Width),
                     7 => number().map(Event::Height),
                     9 => number().map(|n| Event::DecoderDrops(n as u64)),
@@ -419,6 +492,26 @@ impl Player {
             }
             _ => None,
         }
+    }
+}
+
+/// A property reply's value as text: `None` if it failed or the property wasn't available.
+///
+/// # Safety
+/// `event` must be a get-property reply libmpv just returned, read before the next wait.
+unsafe fn reply_text(event: &ffi::Event) -> Option<String> {
+    if event.error < 0 || event.data.is_null() {
+        return None;
+    }
+    // SAFETY: a reply's data is a property struct; a string's data points at a pointer to a
+    // terminated string, libmpv's until the next wait. It's copied here.
+    unsafe {
+        let property = &*(event.data as *const ffi::EventProperty);
+        if property.format != ffi::FORMAT_STRING || property.data.is_null() {
+            return None;
+        }
+        let text = *(property.data as *const *const c_char);
+        (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
     }
 }
 

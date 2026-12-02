@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use crate::gpu::{GL_RGBA8, Gpu, Target};
 use crate::helper::{EXIT_BAD_START, EXIT_CANT_PLAY, EXIT_NO_MPV, PlayState};
 use crate::options::{Options, RenderPath};
-use crate::player::{Event, Player};
+use crate::player::{Event, Player, Request};
 use crate::render::{GlRender, Native};
 
 pub const FD_FILE: c_int = 3;
@@ -429,7 +429,9 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             if fell_back {
                 let _ = player.command(&[b"set", b"hwdec", hwdec.as_bytes()]);
             }
-            fell_back = false;
+            // A new file: its own decoder, frames and fallback. The last file's frame may still
+            // be drawn before this one is loaded; that only starts this one a moment early.
+            (fell_back, first_drawn, told_decoder, hardware, decoder, owed, drawn_size) = (false, false, false, false, None, false, None);
             if player.load_fd(file.as_raw_fd()).is_err() {
                 say("cantplay");
             }
@@ -456,19 +458,17 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 _ => Ok(()),
             };
         }
-        let mut urgent = false;
+        let (mut urgent, mut restarted) = (false, false);
         while let Some(event) = player.next_event() {
             match event {
                 Event::Shutdown => std::process::exit(0),
                 Event::Loaded { video } => {
-                    // A new file: its own decoder, size and frames. Not reset at `load`, as the
-                    // last file's frame can still be drawn until this one is loaded.
-                    (first_drawn, told_decoder, hardware, owed, drawn_size) = (false, false, false, false, None);
                     if !video {
                         say("novideo");
                     }
                 }
-                Event::Failed => say("cantplay"),
+                Event::Failed | Event::Refused(Request::Load) => say("cantplay"),
+                Event::Refused(_) | Event::Answered(_) => {}
                 Event::VideoChanged => {}
                 // Width and height come one at a time: the size is settled after the batch.
                 Event::Width(w) => shown_size.0 = w,
@@ -508,10 +508,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 // `VideoChanged` asks for the size. Once playback (re)starts, the current
                 // frame is drawn whatever the flag says, so a lost wake-up can't leave the
                 // picture undrawn and the player paused for good.
-                Event::Restarted => {
-                    urgent = true;
-                    owed |= natural.is_some();
-                }
+                Event::Restarted => (urgent, restarted) = (true, true),
             }
         }
         let now = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
@@ -526,12 +523,21 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 }
             }
         }
+        // After the size is settled, which may have come in the same batch.
+        owed |= restarted && natural.is_some();
         // Drawn before the state is reported, so the last frame reaches the app before it
         // hears the video has ended.
         'draw: {
             owed |= render.new_frame();
-            let Some(natural) = natural else { break 'draw };
-            let (fw, fh) = fit(natural, woken.size);
+            // libmpv tells the picture's size only once its core is free, and the core waits
+            // for a new frame to be drawn: without the size yet, the frame is drawn at the
+            // window's size (libmpv keeps its shape, with borders), and again at its own
+            // size once that comes.
+            let (fw, fh) = match natural {
+                Some(natural) => fit(natural, woken.size),
+                None if owed => woken.size,
+                None => break 'draw,
+            };
             // A new size draws the frame again, paused or stopped too.
             let resized = drawn_size.is_some_and(|size| size != (fw, fh));
             if !owed && !resized {

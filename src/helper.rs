@@ -25,7 +25,7 @@ use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
 use rustix::pipe::{PipeFlags, pipe_with};
 
 use crate::options::{Options, RenderPath};
-use crate::player::{Event, Player};
+use crate::player::{Event, Player, Request};
 use crate::render::{SwFormat, SwRender};
 
 /// How a player ended, besides the codes the app's own sandbox uses.
@@ -621,18 +621,11 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                         said("novideo");
                     }
                 }
-                Event::Failed => said("cantplay"),
-                Event::Width(w) => {
-                    shown_size.0 = w;
-                    natural = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
-                    last_size = (0, 0);
-                }
-                Event::Height(h) => {
-                    shown_size.1 = h;
-                    natural = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
-                    last_size = (0, 0);
-                }
-                Event::VideoChanged | Event::Decoder(_) | Event::DecoderDrops(_) | Event::LateFrames(_) => {}
+                Event::Failed | Event::Refused(Request::Load) => said("cantplay"),
+                // Width and height come one at a time: the size is settled after the batch.
+                Event::Width(w) => shown_size.0 = w,
+                Event::Height(h) => shown_size.1 = h,
+                Event::VideoChanged | Event::Decoder(_) | Event::DecoderDrops(_) | Event::LateFrames(_) | Event::Refused(_) | Event::Answered(_) => {}
                 Event::Position(at) => state.position = at,
                 Event::Duration(d) => (state.duration, urgent) = (d, true),
                 Event::Paused(p) => (state.paused, urgent) = (p, true),
@@ -648,6 +641,11 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             said(&line);
             reported = line;
             last_report = Instant::now();
+        }
+        let now = Some(shown_size).filter(|n| n.0 > 0.0 && n.1 > 0.0);
+        if now != natural {
+            natural = now;
+            last_size = (0, 0);
         }
         let new_frame = render.new_frame();
         let wanted = (size.0.load(Ordering::Relaxed), size.1.load(Ordering::Relaxed));
