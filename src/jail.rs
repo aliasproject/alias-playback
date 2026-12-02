@@ -83,7 +83,8 @@ pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor) -> Vec<S
     args
 }
 
-/// What a GPU helper's `lock_down` should do: Landlock lets it open files for writing only
+/// What a GPU helper's `lock_down` should do, before it has any other threads (Landlock
+/// applies to the calling thread and the ones it starts later, not to those already running): Landlock lets it open files for writing only
 /// under /dev, and seccomp refuses the system calls that write another process's or its own
 /// memory from outside (`ptrace`, `process_vm_writev` and their kin). With /proc in the jail
 /// for NVIDIA, that keeps code from being changed through /proc/self/mem or those calls.
@@ -119,9 +120,12 @@ pub fn forbid_memory_writes() -> bool {
     program.push(stmt(RET_K, ALLOW));
     program.push(stmt(RET_K, ERRNO | libc::EPERM as u32));
     let filter = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
+    // Every thread the process already has gets it too (TSYNC), not just this one.
+    const SET_MODE_FILTER: libc::c_ulong = 1;
+    const FILTER_FLAG_TSYNC: libc::c_ulong = 1;
     // SAFETY: no new privileges, as seccomp asks of an unprivileged process, and a valid
-    // program that outlives the call.
-    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &filter as *const libc::sock_fprog) == 0 }
+    // program that outlives the call; the kernel copies it.
+    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && libc::syscall(libc::SYS_seccomp, SET_MODE_FILTER, FILTER_FLAG_TSYNC, &filter as *const libc::sock_fprog) == 0 }
 }
 
 /// The command that runs this program jailed with `helper_arg`, ready for `helper::start`.

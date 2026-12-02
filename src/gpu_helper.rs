@@ -257,7 +257,9 @@ impl Wake {
     }
 }
 
-/// Runs a GPU player, and never returns. As `helper::run`, with `options` on the GPU path.
+/// Runs a GPU player, and never returns. As `helper::run`, with `options` on the GPU path,
+/// except that `lock_down` runs first, before any other thread exists (see
+/// `jail::lock_down_gpu_helper`).
 pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: impl FnOnce() -> bool) -> ! {
     let parse = |i: usize| args.get(i).and_then(|a| a.parse::<u32>().ok());
     let (Some(w), Some(h)) = (parse(0), parse(1)) else { std::process::exit(EXIT_BAD_START) };
@@ -269,19 +271,24 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     // SAFETY: descriptors `start` put there, owned by nothing else in this process.
     let (socket, node) = unsafe { (OwnedFd::from_raw_fd(FD_SOCKET), OwnedFd::from_raw_fd(FD_NODE)) };
     let node_fd = node.as_raw_fd();
+    // First, while this is the only thread, so every thread libmpv and the drivers start
+    // inherits it.
+    if !lock_down() {
+        std::process::exit(sandbox_code);
+    }
+    // libmpv starts while the card's OpenGL does: the two take about 50 and 110 ms.
+    let options = Options { start_paused: true, ..*options };
+    let starting = std::thread::spawn(move || Player::new(&options));
     let Ok(gpu) = Gpu::new(node) else { std::process::exit(EXIT_CANT_PLAY) };
-    let player = match Player::new(&Options { start_paused: true, ..*options }) {
-        Ok(player) => player,
-        Err(crate::player::Error::Load(_)) => std::process::exit(EXIT_NO_MPV),
-        Err(_) => std::process::exit(EXIT_CANT_PLAY),
+    let player = match starting.join() {
+        Ok(Ok(player)) => player,
+        Ok(Err(crate::player::Error::Load(_))) => std::process::exit(EXIT_NO_MPV),
+        _ => std::process::exit(EXIT_CANT_PLAY),
     };
     let (find, context) = gpu.proc_address();
     // SAFETY: the context is current on this thread for the life of the process, and the
     // render node stays open inside `gpu`.
     let Ok(mut render) = (unsafe { GlRender::new(&player, find, context, Native::RenderNode(node_fd)) }) else { std::process::exit(EXIT_CANT_PLAY) };
-    if !lock_down() {
-        std::process::exit(sandbox_code);
-    }
     let wake = Arc::new(Wake { shared: Mutex::new(Shared { size: (w.clamp(1, MAX_W), h.clamp(1, MAX_H)), ..Shared::default() }), ready: Condvar::new() });
     let (for_events, for_frames) = (wake.clone(), wake.clone());
     player.on_wakeup(move || for_events.with(|_| ()));
@@ -329,7 +336,7 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
     let (mut reported, mut last_report) = (String::new(), Instant::now() - REPORT_EVERY);
     let mut dropped_reported = String::new();
     let mut natural: Option<(f64, f64)> = None;
-    let mut loaded = false;
+    let mut first_drawn = false;
     let mut wanted_paused = true;
     let mut told_decoder = false;
     loop {
@@ -348,7 +355,8 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 }
                 Some("play") => {
                     wanted_paused = false;
-                    if loaded { player.play() } else { Ok(()) }
+                    // Before the first frame is drawn, it starts once that's on screen.
+                    if first_drawn { player.play() } else { Ok(()) }
                 }
                 Some("seek") => number(words.next()).map_or(Ok(()), |by| player.seek_by(by)),
                 Some("seekat") => number(words.next()).map_or(Ok(()), |at| player.seek_to(at)),
@@ -363,16 +371,25 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             match event {
                 Event::Shutdown => std::process::exit(0),
                 Event::Loaded { video } => {
-                    loaded = true;
+                    first_drawn = false;
                     if !video {
                         say("novideo");
                     }
-                    if !wanted_paused {
-                        let _ = player.set_paused(false);
-                    }
                 }
                 Event::Failed => say("cantplay"),
-                Event::VideoChanged => natural = player.double(c"dwidth").zip(player.double(c"dheight")).filter(|n| n.0 > 0.0 && n.1 > 0.0),
+                Event::VideoChanged => {
+                    natural = player.double(c"dwidth").zip(player.double(c"dheight")).filter(|n| n.0 > 0.0 && n.1 > 0.0);
+                    // The buffers are made now, before the first frame is decoded, so making
+                    // them isn't in the way of showing it.
+                    if let Some(natural) = natural {
+                        let size = fit(natural, woken.size);
+                        for slot in 0..SLOTS {
+                            if !woken.held[slot] {
+                                prepare(&gpu, &socket, &mut targets, slot, size);
+                            }
+                        }
+                    }
+                }
                 Event::Position(at) => state.position = at,
                 Event::Duration(d) => (state.duration, urgent) = (d, true),
                 Event::Paused(p) => (state.paused, urgent) = (p, true),
@@ -401,25 +418,23 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
         // The next buffer the app isn't holding. With none free, this frame is skipped and
         // libmpv counts it as late.
         let Some(slot) = (0..SLOTS).map(|i| (next + i) % SLOTS).find(|s| !woken.held[*s]) else { continue };
-        if targets[slot].as_ref().is_some_and(|t| (t.width, t.height) != (fw, fh)) {
-            gpu.drop_target(targets[slot].take().expect("checked"));
-        }
-        if targets[slot].is_none() {
-            let Ok(target) = gpu.target(fw, fh, &[]) else { std::process::exit(EXIT_CANT_PLAY) };
-            let plane = &target.planes[0];
-            let text = format!("buffer {slot} {fw} {fh} {} {} {} {}", target.fourcc, target.modifier, plane.stride, plane.offset);
-            if target.planes.len() != 1 || send(&socket, &text, &[plane.fd.as_raw_fd()]).is_err() {
-                std::process::exit(EXIT_CANT_PLAY);
-            }
-            targets[slot] = Some(target);
-        }
+        prepare(&gpu, &socket, &mut targets, slot, (fw, fh));
         let target = targets[slot].as_ref().expect("made above");
         // SAFETY: the context is current and the framebuffer is this size.
         if unsafe { render.render(target.fbo as i32, fw as i32, fh as i32, GL_RGBA8, false) }.is_ok() {
             // Whole before the app shows it. An explicit fence would let the card run ahead.
             gpu.finish();
+            render.report_swap();
             wake.with(|shared| shared.held[slot] = true);
             say(&format!("frame {slot}"));
+            // Held paused until now, so the first frame is drawn without hurrying and none is
+            // dropped while the decoder and the card warm up.
+            if !first_drawn {
+                first_drawn = true;
+                if !wanted_paused {
+                    let _ = player.set_paused(false);
+                }
+            }
             if !told_decoder {
                 told_decoder = true;
                 let decoder = player.get(c"hwdec-current").filter(|d| !d.is_empty() && d != "no").unwrap_or_else(|| "software".into());
@@ -428,6 +443,23 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
             next = (slot + 1) % SLOTS;
         }
     }
+}
+
+/// Makes sure `slot` has a buffer of `size`, making and announcing a new one if not.
+fn prepare(gpu: &Gpu, socket: &OwnedFd, targets: &mut [Option<Target>; SLOTS], slot: usize, size: (u32, u32)) {
+    if targets[slot].as_ref().is_some_and(|t| (t.width, t.height) != size) {
+        gpu.drop_target(targets[slot].take().expect("checked"));
+    }
+    if targets[slot].is_some() {
+        return;
+    }
+    let Ok(target) = gpu.target(size.0, size.1, &[]) else { std::process::exit(EXIT_CANT_PLAY) };
+    let plane = &target.planes[0];
+    let text = format!("buffer {slot} {} {} {} {} {} {}", size.0, size.1, target.fourcc, target.modifier, plane.stride, plane.offset);
+    if target.planes.len() != 1 || send(socket, &text, &[plane.fd.as_raw_fd()]).is_err() {
+        std::process::exit(EXIT_CANT_PLAY);
+    }
+    targets[slot] = Some(target);
 }
 
 /// The largest size with the picture's shape that fits in `wanted`, at least one pixel.

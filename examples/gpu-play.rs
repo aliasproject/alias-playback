@@ -70,7 +70,7 @@ fn main() {
     let (mut dropped, mut state, mut decoder) = ((0, 0), None, String::from("?"));
     while let Ok(Some((text, fds))) = gpu_helper::receive(&started.socket) {
         if std::env::var_os("GPU_PLAY_DEBUG").is_some() {
-            eprintln!("< {text}");
+            eprintln!("{:6.0} ms < {text}", start.elapsed().as_secs_f64() * 1000.0);
         }
         match gpu_helper::parse_said(&text) {
             Some(said @ Said::Buffer { slot, .. }) if fds.len() == 1 => buffers[slot] = Some((said, fds)),
