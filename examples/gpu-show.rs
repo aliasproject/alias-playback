@@ -74,7 +74,7 @@ fn main() {
     let exe = jail::own_exe().expect("own path");
     let mut command = if flag("--jail") {
         let mut command = Command::new("bwrap");
-        command.args(jail::gpu_arguments(&exe, vendor)).arg(HELPER_ARG);
+        command.args(jail::gpu_arguments(&exe, vendor, None)).arg(HELPER_ARG);
         command
     } else {
         let mut command = Command::new(&exe);

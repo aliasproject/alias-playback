@@ -72,8 +72,12 @@ pub fn arguments(executable: &Path, sound_socket: Option<&Path>) -> Vec<String> 
 /// gets, plus that card's device files, which drawing and decoding on it need, and nothing
 /// for any other maker. That's the drivers' attack surface too, which Mike accepted for this
 /// (2026-12-02).
-pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor) -> Vec<String> {
-    let mut args = arguments(executable, None);
+///
+/// With `sound_socket` (see [`sound_socket`]), the session's PulseAudio socket goes in
+/// read-only, as for the CPU helper, and the player should use `Audio::Pulse`. PipeWire's own
+/// socket is never bound: its clients reach every stream, screen casts and cameras included.
+pub fn gpu_arguments(executable: &Path, vendor: crate::options::Vendor, sound_socket: Option<&Path>) -> Vec<String> {
+    let mut args = arguments(executable, sound_socket);
     let run = args.len() - 2;
     // No new user namespaces inside: one would give back the privileges the jail drops, enough
     // to mount a procfs of its own and reach /proc/self/mem with no /proc granted.
@@ -274,13 +278,18 @@ mod tests {
     fn only_nvidia_gets_proc_and_its_devices() {
         use crate::options::Vendor;
         for vendor in [Vendor::Nvidia, Vendor::Amd, Vendor::Intel, Vendor::Apple, Vendor::Other] {
-            let text = gpu_arguments(Path::new("/opt/app"), vendor).join(" ");
+            let text = gpu_arguments(Path::new("/opt/app"), vendor, None).join(" ");
             let nvidia = vendor == Vendor::Nvidia;
             assert_eq!(text.contains("--proc /proc"), nvidia, "{vendor:?}");
             assert_eq!(text.contains("/dev/nvidia"), nvidia, "{vendor:?}");
             assert!(text.contains("--dev-bind /dev/dri /dev/dri") && text.contains("--unshare-all"), "{vendor:?}");
             assert!(!text.contains("/dev/video"), "no camera or other V4L2 devices");
             assert!(text.ends_with("-- /playback-helper"), "{vendor:?}");
+            assert!(!text.contains("PULSE_SERVER") && !text.contains("pipewire"), "no socket, no sound");
+            let with_sound = gpu_arguments(Path::new("/opt/app"), vendor, Some(Path::new("/run/user/1000/pulse/native"))).join(" ");
+            assert!(with_sound.contains("--ro-bind /run/user/1000/pulse/native /sound-server") && with_sound.contains("--setenv PULSE_SERVER unix:/sound-server"), "{vendor:?}");
+            assert!(with_sound.contains("--disable-userns") && with_sound.ends_with("-- /playback-helper"), "sound loosens nothing else: {vendor:?}");
+            assert!(!with_sound.contains("pipewire-0"), "PipeWire's own socket is never bound");
         }
     }
 
@@ -295,7 +304,7 @@ mod tests {
             eprintln!("skipped: no bubblewrap with user namespaces here");
             return;
         }
-        let args = gpu_arguments(unshare, crate::options::Vendor::Other);
+        let args = gpu_arguments(unshare, crate::options::Vendor::Other, None);
         let inside = Command::new("bwrap").args(&args).args(["--user", "true"]).status().expect("bubblewrap");
         assert!(!inside.success(), "a new user namespace was made inside the jail");
         // The same command outside the jail works, so the refusal is the jail's.
