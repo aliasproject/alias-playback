@@ -110,11 +110,14 @@ impl Options {
 /// How an M1 scales the picture, on mains and on battery (ALI-3030). libmpv's defaults take
 /// several passes over every frame, which an M1 pays for in power. These draw colour detail
 /// (chroma) and pictures shrunk to the screen in one pass each, which saves about 2.3 W on 4K
-/// HEVC with no visible change: chroma is half the picture's size and soft already, and 4K
-/// shrinks only a little to fit the screen. The colour tests pass with them.
+/// HEVC with no visible change fullscreen: chroma is half the picture's size and soft already,
+/// and 4K shrinks only about 10% to fit the M1's screen. In a small window, where 4K shrinks
+/// several times over, fine detail can shimmer a little more than with libmpv's defaults. The
+/// colour tests pass with them.
 pub const M1_SCALING: &[(&str, &str)] = &[("cscale", "bilinear"), ("dscale", "bilinear"), ("correct-downscaling", "no"), ("linear-downscaling", "no")];
 
-/// What to change when the machine starts or stops running on battery, while playing. On
+/// What to change when the machine starts or stops running on battery, while playing. Only the
+/// GPU helper takes the `battery` and `mains` words: the CPU renderer doesn't use these options. On
 /// battery an M1 enlarges pictures in one pass too, as Qt does, which saves about 0.7 W more
 /// on 1080p and 4K HEVC 8-bit. A 1080p video stretched to an M1's screen is a little softer
 /// that way, so on mains it goes back to libmpv's own upscaling. Nothing else is changed:
