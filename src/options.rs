@@ -84,12 +84,21 @@ impl Options {
     }
 
     /// Every option, name and value, in the order they're set.
+    ///
+    /// On an M1, which decodes on the CPU, a seek decodes every frame on the way to its target
+    /// instead of skipping the ones nothing refers to (libmpv's default): 4K HEVC seeks take
+    /// about 340 ms instead of 470 (ALI-3058). The same change made the desktop's seeks slower,
+    /// twice as slow with NVDEC and slower on the CPU too, so nothing else is given the option.
+    /// Either way the seek lands on the exact frame.
     pub fn pairs(&self) -> Vec<(&'static str, &'static str)> {
         let mut pairs = BASE.to_vec();
         pairs.push(("hwdec", hwdec_value(self.render, self.hwdec)));
         pairs.push(("ao", audio_value(self.audio)));
         pairs.push(("audio-display", if self.cover_art { "embedded-first" } else { "no" }));
         pairs.push(("pause", if self.start_paused { "yes" } else { "no" }));
+        if self.hwdec == Hwdec::For(Vendor::Apple) {
+            pairs.push(("hr-seek-framedrop", "no"));
+        }
         pairs
     }
 }
@@ -186,6 +195,18 @@ mod tests {
 
     fn value(options: &Options, name: &str) -> Option<&'static str> {
         options.pairs().into_iter().rev().find(|(n, _)| *n == name).map(|(_, v)| v)
+    }
+
+    #[test]
+    fn only_the_m1_decodes_every_frame_on_a_seek() {
+        for render in [RenderPath::Cpu, RenderPath::Gpu] {
+            let m1 = Options { render, hwdec: Hwdec::For(Vendor::Apple), ..Options::cpu() };
+            assert_eq!(value(&m1, "hr-seek-framedrop"), Some("no"));
+            for hwdec in [Hwdec::Off, Hwdec::Auto, Hwdec::For(Vendor::Nvidia), Hwdec::For(Vendor::Amd), Hwdec::For(Vendor::Intel), Hwdec::For(Vendor::Other)] {
+                let other = Options { render, hwdec, ..Options::cpu() };
+                assert_eq!(value(&other, "hr-seek-framedrop"), None, "{hwdec:?}");
+            }
+        }
     }
 
     #[test]
