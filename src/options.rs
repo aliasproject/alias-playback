@@ -90,6 +90,9 @@ impl Options {
     /// about 340 ms instead of 470 (ALI-3058). The same change made the desktop's seeks slower,
     /// twice as slow with NVDEC and slower on the CPU too, so nothing else is given the option.
     /// Either way the seek lands on the exact frame.
+    ///
+    /// An M1 also scales the picture more cheaply ([`M1_SCALING`]), and more cheaply still on
+    /// battery ([`on_battery`]).
     pub fn pairs(&self) -> Vec<(&'static str, &'static str)> {
         let mut pairs = BASE.to_vec();
         pairs.push(("hwdec", hwdec_value(self.render, self.hwdec)));
@@ -98,8 +101,33 @@ impl Options {
         pairs.push(("pause", if self.start_paused { "yes" } else { "no" }));
         if self.hwdec == Hwdec::For(Vendor::Apple) {
             pairs.push(("hr-seek-framedrop", "no"));
+            pairs.extend_from_slice(M1_SCALING);
         }
         pairs
+    }
+}
+
+/// How an M1 scales the picture, on mains and on battery (ALI-3030). libmpv's defaults take
+/// several passes over every frame, which an M1 pays for in power. These draw colour detail
+/// (chroma) and pictures shrunk to the screen in one pass each, which saves about 2.3 W on 4K
+/// HEVC with no visible change fullscreen: chroma is half the picture's size and soft already,
+/// and 4K shrinks only about 10% to fit the M1's screen. In a small window, where 4K shrinks
+/// several times over, fine detail can shimmer a little more than with libmpv's defaults. The
+/// colour tests pass with them.
+pub const M1_SCALING: &[(&str, &str)] = &[("cscale", "bilinear"), ("dscale", "bilinear"), ("correct-downscaling", "no"), ("linear-downscaling", "no")];
+
+/// What to change when the machine starts or stops running on battery, while playing. Only the
+/// GPU helper takes the `battery` and `mains` words: the CPU renderer doesn't use these options. On
+/// battery an M1 enlarges pictures in one pass too, as Qt does, which saves about 0.7 W more
+/// on 1080p and 4K HEVC 8-bit. A 1080p video stretched to an M1's screen is a little softer
+/// that way, so on mains it goes back to libmpv's own upscaling. Nothing else is changed:
+/// these were measured on an M1 only.
+pub fn on_battery(hwdec: Hwdec, battery: bool) -> &'static [(&'static str, &'static str)] {
+    match (hwdec, battery) {
+        (Hwdec::For(Vendor::Apple), true) => &[("scale", "bilinear"), ("sigmoid-upscaling", "no")],
+        // libmpv's defaults.
+        (Hwdec::For(Vendor::Apple), false) => &[("scale", "lanczos"), ("sigmoid-upscaling", "yes")],
+        _ => &[],
     }
 }
 
@@ -206,6 +234,36 @@ mod tests {
                 let other = Options { render, hwdec, ..Options::cpu() };
                 assert_eq!(value(&other, "hr-seek-framedrop"), None, "{hwdec:?}");
             }
+        }
+    }
+
+    #[test]
+    fn only_the_m1_scales_cheaply() {
+        for render in [RenderPath::Cpu, RenderPath::Gpu] {
+            let m1 = Options { render, hwdec: Hwdec::For(Vendor::Apple), ..Options::cpu() };
+            for (name, wanted) in M1_SCALING {
+                assert_eq!(value(&m1, name), Some(*wanted), "{name}");
+            }
+            for hwdec in [Hwdec::Off, Hwdec::Auto, Hwdec::For(Vendor::Nvidia), Hwdec::For(Vendor::Amd), Hwdec::For(Vendor::Intel), Hwdec::For(Vendor::Other)] {
+                let other = Options { render, hwdec, ..Options::cpu() };
+                for name in ["cscale", "dscale", "correct-downscaling", "linear-downscaling", "scale", "sigmoid-upscaling"] {
+                    assert_eq!(value(&other, name), None, "{hwdec:?} {name}");
+                }
+                assert!(on_battery(hwdec, true).is_empty() && on_battery(hwdec, false).is_empty(), "{hwdec:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn battery_and_mains_change_the_same_options() {
+        let apple = Hwdec::For(Vendor::Apple);
+        let names = |b| on_battery(apple, b).iter().map(|(n, _)| *n).collect::<Vec<_>>();
+        assert_eq!(names(true), names(false));
+        assert!(!on_battery(apple, true).is_empty());
+        assert_ne!(on_battery(apple, true), on_battery(apple, false));
+        // None of them is also fixed at start, which would be undone on mains.
+        for (name, _) in on_battery(apple, true) {
+            assert!(M1_SCALING.iter().all(|(n, _)| n != name), "{name}");
         }
     }
 

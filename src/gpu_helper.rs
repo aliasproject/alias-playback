@@ -553,6 +553,14 @@ pub fn run(args: &[String], options: &Options, sandbox_code: i32, lock_down: imp
                 Some("volume") => number(words.next()).map_or(Ok(()), |v| player.set_volume(v.clamp(0.0, 100.0))),
                 Some("mute") => player.set_muted(true),
                 Some("unmute") => player.set_muted(false),
+                // The machine started or stopped running on battery: an M1 changes how it
+                // scales (`options::on_battery`); everything else changes nothing.
+                Some(word @ ("battery" | "mains")) => {
+                    for (name, value) in crate::options::on_battery(options.hwdec, word == "battery") {
+                        let _ = player.command(&[b"set", name.as_bytes(), value.as_bytes()]);
+                    }
+                    Ok(())
+                }
                 _ => Ok(()),
             };
         }
