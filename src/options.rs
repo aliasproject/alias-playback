@@ -108,18 +108,17 @@ impl Options {
 }
 
 /// How an M1 scales the picture, on mains and on battery (ALI-3030). libmpv's defaults take
-/// several passes over every frame, which an M1 pays for in power: about 3 W more than
-/// Omaview's Qt player on 4K HEVC. These draw colour detail (chroma) and pictures shrunk to the
-/// screen in one pass each, which took 4K HEVC from about 19.9 W to 17.5 W, with no visible
-/// change: chroma is half the picture's size and soft already, and 4K shrinks only a little to
-/// fit the screen. The colour tests pass with them.
+/// several passes over every frame, which an M1 pays for in power. These draw colour detail
+/// (chroma) and pictures shrunk to the screen in one pass each, which saves about 2.3 W on 4K
+/// HEVC with no visible change: chroma is half the picture's size and soft already, and 4K
+/// shrinks only a little to fit the screen. The colour tests pass with them.
 pub const M1_SCALING: &[(&str, &str)] = &[("cscale", "bilinear"), ("dscale", "bilinear"), ("correct-downscaling", "no"), ("linear-downscaling", "no")];
 
 /// What to change when the machine starts or stops running on battery, while playing. On
-/// battery an M1 enlarges pictures in one pass too, as Qt does, which brings it level with or
-/// below Omaview's power (4K HEVC 16.7–17.2 W against 16.5–17.4 W). A 1080p video stretched to
-/// an M1's screen is a little softer that way, so on mains it goes back to libmpv's own
-/// upscaling. Nothing else is changed: these were measured on an M1 only.
+/// battery an M1 enlarges pictures in one pass too, as Qt does, which saves about 0.7 W more
+/// on 1080p and 4K HEVC 8-bit. A 1080p video stretched to an M1's screen is a little softer
+/// that way, so on mains it goes back to libmpv's own upscaling. Nothing else is changed:
+/// these were measured on an M1 only.
 pub fn on_battery(hwdec: Hwdec, battery: bool) -> &'static [(&'static str, &'static str)] {
     match (hwdec, battery) {
         (Hwdec::For(Vendor::Apple), true) => &[("scale", "bilinear"), ("sigmoid-upscaling", "no")],
